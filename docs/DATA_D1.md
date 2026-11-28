@@ -103,7 +103,15 @@ npx wrangler d1 migrations apply DB --remote
 | `0010_pay_withdrawals_chain.sql` | `pay_withdrawals.chain`: у заявки своя сеть, платить — в неё |
 | `0011_admin_accounts.sql` | admin_accounts (ключи помощников, только хеши) и admin_audit |
 | `0012_pay_sweeps.sql` | `pay_sweeps` — журнал **намерений** сбора USDT: адрес, сумма, `nonce`, `txid`, статус (`queued` → `broadcasting` → `sent` → `confirmed` / `failed`). Триггер запрещает менять сумму, получателя и `idem_key` задним числом |
-| `0013_ops_usage_work.sql` | `ops_usage.work` — второй счётчик бережливости: игровые действия (обращения к миру). `requests` при этом = ровно то, что считает Cloudflare: пачка из 10 операций стоит 1 запрос |
+
+`ops_usage` (счётчик бережливости) в этом списке нет намеренно: таблица
+создаётся и чинится воркером на первом запросе (`worker/src/ops/budget.ts` →
+`ensureOpsSchema`), потому что деплой идёт из браузера и `wrangler d1 migrations
+apply` оттуда не запустить. Миграцией её не покрывают и не надо: `ALTER TABLE`
+в миграции упал бы на чистой базе, где таблицы ещё нет. Колонка `work` —
+игровые действия (обращения к миру) — приезжает тем же `ALTER` внутри
+`ensureOpsSchema`; `requests` при этом означает ровно то, что считает Cloudflare:
+пачка из 10 операций стоит 1 запрос.
 
 Ручная корректировка баланса игрока (`POST /admin/pay/adjust`, только владелец) —
 это строка `pay_ledger` с `reason = 'adjust'`, `source_ref = 'admin:<причина>'` и
