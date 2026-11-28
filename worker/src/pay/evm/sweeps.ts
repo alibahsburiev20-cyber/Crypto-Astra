@@ -399,10 +399,16 @@ async function writeSweepAudit(
     // адресу», и «итог батча» — с детерминированным id из времени они столкнулись
     // бы (UNIQUE по `pay_audit_log.id`) и вторая запись молча пропала бы.
     auditSeq += 1;
+    // Счётчик один на изолят, а изолятов много: два воркера в одну миллисекунду
+    // с тем же адресом и причиной выдали бы одинаковый id, и вторая запись
+    // пропала бы молча (ошибку вставки мы глотаем, чтобы аудит не валил сбор).
+    const rnd = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 8)
+      : shortHash(`${address}${note}${now}`).slice(0, 8);
     await db.prepare(
       'INSERT INTO pay_audit_log (id, actor, action, target, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     ).bind(
-      `au_swp_${now.toString(36)}_${auditSeq.toString(36)}_${shortHash(address + note).slice(0, 6)}`,
+      `au_swp_${now.toString(36)}_${auditSeq.toString(36)}_${rnd}`,
       `admin:${actor}`, 'sweep', address,
       JSON.stringify({ amountMicro, chain, note }), now,
     ).run();

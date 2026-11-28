@@ -124,6 +124,14 @@ describe('гейты перед сбором', () => {
     expect((await res.json() as { error: string }).error).toBe('bad_chain');
   });
 
+  it('сеть не угадывается: на активной TRON без `chain` — 400, а не «собрать из BNB»', async () => {
+    const { env } = build();
+    (env as unknown as Record<string, string>).PAY_CHAIN = 'tron';
+    const res = await post(env, { dryRun: true });
+    expect(res.status).toBe(400);
+    expect((await res.json() as { error: string }).error).toBe('bad_chain');
+  });
+
   it('адрес игрока проверяется на месте: 400 bad_address, а не «не нашли»', async () => {
     const { env } = build();
     for (const address of ['0x123', 'TQrQg', '0x' + 'g'.repeat(40)]) {

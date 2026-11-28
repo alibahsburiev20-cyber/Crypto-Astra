@@ -791,7 +791,11 @@ export async function adminPaySweepRun(request: Request, env: Env): Promise<Resp
   if (address && !/^0x[0-9a-f]{40}$/i.test(address)) throw new ApiError(400, 'bad_address');
   const destination = String(env.PAY_HOT_ADDRESS ?? '').trim();
   if (!destination) throw new ApiError(503, 'hot_wallet_missing');
-  const chain = parsePayChain(body.chain) ?? (chainSpec(env, flags).chain === 'tron' ? 'bsc' : chainSpec(env, flags).chain);
+  // Сеть либо названа, либо это активная EVM-цепь. Угадывать «BNB, раз ничего не
+  // сказали» нельзя: на сборке с `PAY_CHAIN=tron` это означало бы «оператор
+  // нажал в TRON, а мы увели USDT из BNB».
+  const active = chainSpec(env, flags).chain;
+  const chain = parsePayChain(body.chain) ?? (active === 'tron' ? null : active);
   if (chain !== 'bsc' && chain !== 'polygon') throw new ApiError(400, 'bad_chain');
   const spec = chainSpecFor(env, chain, flags);
   if (!spec.contract || !spec.apiBase) throw new ApiError(503, 'chain_not_configured');

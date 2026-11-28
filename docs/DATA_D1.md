@@ -98,6 +98,11 @@ npx wrangler d1 migrations apply DB --remote
 | `0006_pool.sql` | pool_entries (append-only, `ref` уникален), индексы и триггеры |
 | `0007_astra_pay.sql` | таблицы Astra Pay: `pay_addresses`, `pay_deposits`, `pay_ledger`, `pay_withdrawals`, `pay_audit_log` (append-only) |
 
+| `0008_pay_addresses_chain.sql` | перестройка `pay_addresses` под колонку `chain` (адрес — на сеть, не на игрока) |
+| `0009_pay_addresses_polygon.sql` | `polygon` в `CHECK (chain)` — вторая EVM-сеть того же рельса |
+| `0010_pay_withdrawals_chain.sql` | `pay_withdrawals.chain`: у заявки своя сеть, платить — в неё |
+| `0011_admin_accounts.sql` | admin_accounts (ключи помощников, только хеши) и admin_audit |
+| `0012_pay_sweeps.sql` | `pay_sweeps` — журнал **намерений** сбора USDT: адрес, сумма, `nonce`, `txid`, статус (`queued` → `broadcasting` → `sent` → `confirmed` / `failed`). Триггер запрещает менять сумму, получателя и `idem_key` задним числом |
 Ручная корректировка баланса игрока (`POST /admin/pay/adjust`, только владелец) —
 это строка `pay_ledger` с `reason = 'adjust'`, `source_ref = 'admin:<причина>'` и
 `idem_key = 'admadj:<ключ оператора>'`; параллельно — `balance_credit` /
@@ -105,10 +110,11 @@ npx wrangler d1 migrations apply DB --remote
 может: `UPDATE`/`DELETE` по `pay_ledger` закрыты триггерами, поэтому «списать»
 всегда означает «дописать обратную проводку», которую видят сверка и экспорт
 данных игрока.
-| `0008_pay_addresses_chain.sql` | перестройка `pay_addresses` под колонку `chain` (адрес — на сеть, не на игрока) |
-| `0009_pay_addresses_polygon.sql` | `polygon` в `CHECK (chain)` — вторая EVM-сеть того же рельса |
-| `0010_pay_withdrawals_chain.sql` | `pay_withdrawals.chain`: у заявки своя сеть, платить — в неё |
-| `0011_admin_accounts.sql` | admin_accounts (ключи помощников, только хеши) и admin_audit |
+
+> `pay_sweeps` — **не** бухгалтерия. Баланс игрока живёт в `pay_ledger`, и сбор его
+> не трогает: зачёт депозита состоялся по событию сети, вторая проводка удвоила бы
+> баланс. Здесь только «что мы собирались отправить и чем кончилось».
+>
 
 Правила: не менять уже применённые файлы, добавлять новый номер. Перед выкладкой
 проверять на локальной D1.
