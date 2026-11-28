@@ -4566,13 +4566,29 @@ for (const b of document.querySelectorAll('[data-soon]')) b.addEventListener('cl
 
 // Раз в секунду обновляем только таймеры, а не весь DOM: иначе у пользователя
 // закрывался бы список планет, открытый в <select>.
+// Один перезапрос на каждый приключившийся рейс, а не опрос «раз в 5 секунд,
+// пока есть завершённый». Разница — ровно в том, сколько игроков мы тянем:
+// прежняя схема на 1 000 одновременных окон прилёта давала 12 000 запросов в
+// минуту к воркеру и столько же обращений к мирам игроков, то есть съедала
+// суточный лимит Cloudflare за несколько часов тихой игры. Счётчик попыток на
+// ключ — чтобы при отказе сети попытка была (три), а не бесконечный цикл.
+const arrivalAsks = new Map();
 setInterval(() => {
   clock += 1;
   if (state) updateTimers();
-  // Любое завершение — сигнал перезапросить /me: наград там сразу несколько,
-  // и «в пути» обязано перестать считаться, пока игрок смотрит на экран.
-  const arrived = activeExpeditions().some((a) => left(a.endsAt) === 0);
-  if (arrived && clock % 5 === 0) loadGame();
+  for (const a of activeExpeditions()) {
+    if (left(a.endsAt) !== 0) continue;
+    const key = `${a.id ?? a.planet}:${a.endsAt}`;
+    const asked = arrivalAsks.get(key) ?? 0;
+    if (asked >= 3) continue;
+    arrivalAsks.set(key, asked + 1);
+    loadGame().then(() => {
+      // Рейс ушёл из «в пути» — ключ больше не нужен; иначе Map растёт весь день.
+      if (!activeExpeditions().some((x) => `${x.id ?? x.planet}:${x.endsAt}` === key)) arrivalAsks.delete(key);
+    });
+    break;
+  }
+  if (arrivalAsks.size > 64) arrivalAsks.clear();
 }, 1000);
 
 (async () => {

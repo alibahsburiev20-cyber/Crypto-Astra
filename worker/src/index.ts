@@ -3,7 +3,7 @@ import { cleanupAuthLimits } from './auth/rateLimit';
 import { ensureArchiveSchema } from './db/bootstrap';
 import { payFlags } from './pay/flags';
 import { chainSpec, evmChainSpecs } from './pay/chain';
-import { applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
+import { APPLY_PER_PASS, applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
 import { createEvmRpc } from './pay/evm/rpc';
 import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
 import { applyEvmSweepConfirmations } from './pay/evm/sweeps';
@@ -16,6 +16,7 @@ import { usdtContracts } from './pay/tron/contracts';
 import { cleanupSessions } from './auth/sessions';
 import type { Env } from './env';
 import { floodCheck } from './http/floodGuard';
+import { PING_BUDGET_MS, pingShifts, runPings, worldsForShift } from './ops/pings';
 import { route } from './http/router';
 import { staticResponse } from './http/static';
 import { withBudget } from './ops/guard';
@@ -66,13 +67,21 @@ export default {
   },
   // Часовой cron — страховка, если будильник мира не сработал. Сверка и рейсы живут в alarm мира.
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const startedAt = Date.now();
     const ids = await worldIds(env);
-    for (const id of ids) {
-      try {
-        await env.WORLD.get(env.WORLD.idFromName(id)).poke();
-      } catch (e) {
-        console.error('poke failed', id, e);
-      }
+    // Обход по сменам и с дедлайном: раньше каждый мир будили подряд и без
+    // ожидания — на полной деревне это значило либо съесть весь лимит запросов
+    // Durable Objects (и оставить игроков без действий), либо увязнуть в одном
+    // зависшем изоляте так, что до денег и архива cron уже не дошёл бы.
+    const shifts = pingShifts(env.WORLD_PING_SHIFTS);
+    const due = worldsForShift(ids, shifts, new Date(startedAt).getUTCHours());
+    const pings = await runPings(
+      due,
+      (id) => env.WORLD.get(env.WORLD.idFromName(id)).poke(),
+      { deadlineAt: startedAt + PING_BUDGET_MS },
+    );
+    if (pings.failed || pings.skipped) {
+      console.log('world pings', { shifts, worlds: ids.length, due: due.length, ...pings });
     }
     // Архив: снимки миров в R2 (если бакет подключён) и историю сезонов в D1.
     // Таблицы создаём сами: деплой идёт из браузера, `wrangler d1 migrations`
@@ -129,7 +138,7 @@ export default {
               confirmations: rail.confirmations,
               addresses,
             }, Date.now());
-            const applied = await applyEvmDeposits(env.DB, rail.contract, Date.now(), 100, rail.chain);
+            const applied = await applyEvmDeposits(env.DB, rail.contract, Date.now(), APPLY_PER_PASS, rail.chain);
             if (scanned.stored || scanned.error || applied.credited || applied.orphan) {
               console.log('pay monitor evm', { chain: rail.chain }, scanned, applied);
             }

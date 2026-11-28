@@ -22,7 +22,7 @@ import { accountDelete, accountExport } from '../routes/account';
 import { enforceUserLimit } from './userLimit';
 import { errorResponse, json, readJson } from './response';
 import { ApiError } from '../world/errors';
-import { consumeRequest, dailyBudget, isBlocked, peekBudget, secondsUntilReset } from '../ops/budget';
+import { consumeRequest, dailyBudget, isBlocked, peekBudget, secondsUntilReset, workBudget } from '../ops/budget';
 import { BATCH_MAX_BODY, BATCH_MAX_OPS, parseBatchOps, runBatch } from './batch';
 
 export async function route(request: Request, env: Env): Promise<Response> {
@@ -34,7 +34,9 @@ export async function route(request: Request, env: Env): Promise<Response> {
     // даже когда всё остальное уже в `sleep`.
     if (p === '/ops/status' && m === 'GET') {
       const now = Date.now();
-      const state = await peekBudget(env.DB, now, dailyBudget(env.REQUEST_BUDGET));
+      const state = await peekBudget(
+        env.DB, now, dailyBudget(env.REQUEST_BUDGET), workBudget(env.WORK_BUDGET),
+      );
       return json({
         ok: true,
         ...state,
@@ -55,15 +57,20 @@ export async function route(request: Request, env: Env): Promise<Response> {
 
       const now = Date.now();
       const limit = dailyBudget(env.REQUEST_BUDGET);
+      const workLimit = workBudget(env.WORK_BUDGET);
       const outcome = await runBatch({
         ops: parsed.ops,
         headers: request.headers,
         dispatch: (sub) => route(sub, env),
         origin: url.origin,
         consume: async () => {
-          // Каждая операция пачки — отдельный запрос в бюджете: иначе пачка
-          // стала бы способом обойти суточный лимит.
-          const state = await consumeRequest(env.DB, Date.now(), limit);
+          // Операция пачки НЕ платит за HTTP-запрос (пачка = один запрос, его уже
+          // списал `withBudget`), но платит за обращение к миру: `work` на одну
+          // операцию. Именно это число и ограничивает, сколько игроков мы
+          // тянем, — обходить его пачкой нельзя.
+          const state = await consumeRequest(
+            env.DB, Date.now(), limit, workLimit, { requests: 0, work: 1 },
+          );
           if (isBlocked(state.mode, 'normal')) {
             return { allowed: false, error: state.mode, retryAfter: secondsUntilReset(now) };
           }
