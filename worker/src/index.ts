@@ -6,7 +6,8 @@ import { chainSpec, evmChainSpecs } from './pay/chain';
 import { APPLY_PER_PASS, applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
 import { createEvmRpc } from './pay/evm/rpc';
 import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
-import { applyEvmSweepConfirmations } from './pay/evm/sweeps';
+import { applyEvmSweepConfirmations, evmSweepSignerClient, runEvmSweep, SWEEP_CONFIRM } from './pay/evm/sweeps';
+import { formatPayoutQueueReport, maxGasPriceWei, runEvmPayoutQueue } from './pay/evm/payoutSend';
 import { applyDeposits, scanAll, trongridFetcher } from './pay/monitor';
 import { tronApiBase } from './pay/tron/contracts';
 import { ensurePaySchema } from './pay/schema';
@@ -181,6 +182,20 @@ export default {
       }
     }
 
+    // Автомат выплат: отправить очередь `reserved`, а не ждать руки оператора.
+    // Включается ДВУМЯ флагами: `PAYOUTS_ENABLED` (выплаты разрешены) и
+    // `PAY_AUTORUN` (разрешено уходить самим). Без второго cron видит очередь и
+    // молчит — «включил выплаты, и деньги пошли без человека» не должно
+    // следовать из одной строчки в конфиге.
+    if (pay.payouts && pay.autorun) {
+      try {
+        const report = await runEvmPayoutQueue(env, { flags: pay });
+        if (report.attempted || report.stopped) console.log('pay payouts autorun', report, formatPayoutQueueReport(report));
+      } catch (e) {
+        console.error('pay payouts autorun failed', e);
+      }
+    }
+
     // Сбор с депозитных адресов: cron доводит до конца то, что уже отправлено.
     // План и саму отправку мы намеренно оставили руками (`/admin/pay/sweep/run`):
     // подписывать чужим ключом должен человек. А вот «ушла ли транзакция» —
@@ -195,6 +210,37 @@ export default {
           if (res.checked) console.log('pay sweeps confirm', { chain: rail.chain, ...res });
         } catch (e) {
           console.error('pay sweeps confirm failed', rail.chain, e);
+        }
+      }
+      // Раз в сутки (ночной cron) — и сам сбор, если включён `PAY_AUTORUN`.
+      // Ключ идемпотентности привязан к UTC-дню, поэтому повторный проход в тот
+      // же день ничего не увели дважды; адрес без нативки на газ пропускается и
+      // попадает в отчёт (`no_gas`), а не валит весь обход.
+      const destination = String(env.PAY_HOT_ADDRESS ?? '').trim();
+      if (pay.autorun && controller.cron === '0 3 * * *' && destination) {
+        for (const rail of evmChainSpecs(env, pay)) {
+          if (!rail.contract || !rail.apiBase || !rail.chainId) continue;
+          try {
+            const result = await runEvmSweep({
+              db: env.DB,
+              rpc: createEvmRpc({ url: rail.apiBase, fetchImpl: fetch }),
+              signer: evmSweepSignerClient(env),
+              chain: rail.chain,
+              chainId: rail.chainId,
+              contract: rail.contract,
+              network: pay.network,
+              destination,
+              actor: 'cron',
+              idemKey: `auto:${new Date(Date.now()).toISOString().slice(0, 10)}`,
+              dryRun: false,
+              confirm: SWEEP_CONFIRM,
+              maxGasPriceWei: maxGasPriceWei(rail.chain, env.PAY_MAX_GAS_PRICE_WEI),
+              now: Date.now(),
+            });
+            console.log('pay sweep autorun', { chain: rail.chain, total: result.total, rows: result.rows.length, skipped: result.skipped.length });
+          } catch (e) {
+            console.error('pay sweep autorun failed', rail.chain, e);
+          }
         }
       }
     }

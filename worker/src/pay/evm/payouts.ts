@@ -22,8 +22,16 @@ import type { EvmRpc } from './rpc';
 /** Scope замка в `pay_operations`. */
 export const NONCE_SCOPE = 'evm_nonce';
 
-/** Сколько заявок за один проход сверяем: cron не должен выставлять очередь в RPC. */
-export const PAYOUT_VERIFY_LIMIT = 20;
+/**
+ * Сколько заявок за один проход сверяем.
+ *
+ * 20 было закладывалось, пока «проход» означал нажатие кнопки оператором. Когда
+ * сверку делает cron (24 раза в сутки), 20 = 480 подтверждений в сутки и очередь
+ * из «sent, но не подтверждено» растёт быстрее, чем разбирается — заявка висит с
+ * уже списанными деньгами не час, а сутки. 100 за проход — это 2 400 в сутки, и
+ * это всё ещё не «сколько есть»: RPC на каждое подтверждение отдельный.
+ */
+export const PAYOUT_VERIFY_LIMIT = 100;
 
 export function nonceKey(chainId: number, owner: string, nonce: number): string {
   return `${chainId}:${owner.toLowerCase()}:${nonce}`;

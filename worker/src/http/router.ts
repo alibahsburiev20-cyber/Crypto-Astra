@@ -8,7 +8,7 @@ import {
   referralApply, repair, season, shipBuy, social, startExpedition,
 } from '../routes/game';
 import {
-  adminPay, adminPayAdjust, adminPayAdjustInfo, adminPayPrize, adminPayPrizeAward, adminPaySend,
+  adminPay, adminPayAdjust, adminPayAdjustInfo, adminPayPrize, adminPayPrizeAward, adminPaySend, adminPaySendQueue,
   adminPaySolvency, adminPayStop, adminPaySweepPlan, adminPaySweepRun, adminPaySweeps, adminPayWithdrawal,
   payAccount, payAddress, payProducts, payPurchase,
   payQr, payStatus, payWithdraw, payWithdrawals,
@@ -120,11 +120,13 @@ export async function route(request: Request, env: Env): Promise<Response> {
       || p === '/admin/pay/send' || p === '/admin/pay/sweep/plan'
       || p === '/admin/pay/prize' || p === '/admin/pay/prize/award'
       || p === '/admin/pay/adjust' || p === '/admin/pay/solvency'
-      || p === '/admin/pay/sweep/run' || p === '/admin/pay/sweeps') {
+      || p === '/admin/pay/sweep/run' || p === '/admin/pay/sweeps'
+      || p === '/admin/pay/send/queue') {
       if (m === 'GET' && p === '/admin/pay') return await adminPay(request, env);
       if (m === 'GET' && p === '/admin/pay/sweep/plan') return await adminPaySweepPlan(request, env);
       if (m === 'GET' && p === '/admin/pay/sweeps') return await adminPaySweeps(request, env);
       if (m === 'POST' && p === '/admin/pay/sweep/run') return await adminPaySweepRun(request, env);
+      if (m === 'POST' && p === '/admin/pay/send/queue') return await adminPaySendQueue(request, env);
       if (m === 'GET' && p === '/admin/pay/prize') return await adminPayPrize(request, env);
       if (m === 'GET' && p === '/admin/pay/solvency') return await adminPaySolvency(request, env);
       if (m === 'GET' && p === '/admin/pay/adjust') return await adminPayAdjustInfo(request, env);

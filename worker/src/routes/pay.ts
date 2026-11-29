@@ -9,9 +9,15 @@ import { qrPng } from '../pay/qr';
 import { prizeSharePercent, usdtPoolBlock } from '../pay/pool';
 import { SWEEP_FEE_SUN, accountBalances, sweepChainDeps, sweepPlan } from '../pay/sweep';
 import { evmChainId } from '../pay/evm/config';
-import { BroadcastError as EvmBroadcastError, DEFAULT_MAX_GAS_PRICE_WEI, evmRpcFor, evmSignerClient, payoutGas, sendUsdtEvm } from '../pay/evm/broadcast';
-import { evmAccountBalances, evmHotWalletState, formatBnb, gasCostWei } from '../pay/evm/balances';
-import { releaseNonce, reserveNonce } from '../pay/evm/payouts';
+// `evmRpcFor` остался здесь: план сбора и отчёт о платёжеспособности читают сеть
+// сами. Путь самой выплаты (газ → подпись → отправка) переехал в
+// `pay/evm/payoutSend`, и дублировать его в маршруте нельзя.
+import { evmRpcFor } from '../pay/evm/broadcast';
+import {
+  maxGasPriceWei, PAYOUT_RUN_LIMIT, formatPayoutQueueReport, pendingPayoutQueue, runEvmPayoutQueue,
+  sendOneEvmPayout,
+} from '../pay/evm/payoutSend';
+import { evmAccountBalances, evmHotWalletState } from '../pay/evm/balances';
 import { evmSweepPlan, formatSweepTotals } from '../pay/evm/sweep';
 import { isTestnetNetwork } from '../pay/flags';
 import { hotWalletState } from '../pay/hotwallet';
@@ -454,7 +460,10 @@ export async function adminPay(request: Request, env: Env): Promise<Response> {
   ]);
   return json({
     ok: true,
-    flags: publicFlags(flags),
+    // `autorun` — только здесь: публичный `/pay/status.json` не должен объявлять,
+    // что деньги уходят сами (это подсказка для того, кто ищет момент, когда
+    // кошелёк не смотрит). Админу же без этого не объяснить, почему очередь стоит.
+    flags: { ...publicFlags(flags), autorun: flags.autorun },
     chain: {
       name: spec.chain, label: spec.label, network: spec.network,
       decimals: spec.decimals, contract: spec.contract, confirmations: spec.confirmations,
@@ -620,80 +629,87 @@ export async function adminPaySend(request: Request, env: Env): Promise<Response
 }
 
 
+/** Слово подтверждения для «отправить всю очередь»: одно и то же у сбора и выплат. */
+export const PAYOUT_QUEUE_CONFIRM = 'PAY';
+
 /**
- * Выплата в BNB Chain: газ, кошелёк, замок на nonce, подпись, отправка.
+ * Выплата в EVM: газ, кошелёк, замок на nonce, подпись, отправка.
  *
- * Порядок такой специально: сначала «нечем платить» (409, заявка остаётся
- * `reserved`), и только потом занимаем nonce и что-либо подписываем. Разрыв
- * между «подписали» и «отправили» — единственное место, где деньги могут
- * застрять, и он должен быть как можно короче.
+ * Сама реализация — в `pay/evm/payoutSend.sendOneEvmPayout`, потому что тот же
+ * шаг делает и cron-автомат. Здесь только перевод результата в HTTP-ответ:
+ * два порядка действий (в кнопке проверка есть, в cron её забыли) — это способ
+ * потерять деньги, а не ускорить выплаты.
  */
 async function sendEvmPayout(
   env: Env, spec: ChainSpec, id: string, address: string, amountMicro: number, attempt: number,
 ): Promise<Response> {
-  const flags = payFlags(env);
-  const owner = String(env.PAY_HOT_ADDRESS ?? '').trim();
-  const recipient = spec.normalizeAddress(String(address ?? ''));
-  if (!spec.isAddress(recipient)) throw new ApiError(422, 'bad_destination_chain');
-
-  // Ноду берём СПЕКУ заявки, а не активную цепь: `PAY_CHAIN` может измениться
-  // между «игрок подал заявку на Polygon» и «админ нажал отправить», и тогда
-  // через BNB-RPC мы искали бы квитанцию polygon-перевода — «заявка висит в
-  // sent» при деньгах, которые уже ушли.
-  const rpc = evmRpcFor(env, fetch, spec);
-  // `chainId` берём из спеки активной сети (BNB 56/97, Polygon 137/80002):
-  // харкод «BSC_MAINNET» здесь означал бы подпись для 56, отправленную в Polygon.
-  const chainId = spec.chainId ?? evmChainId(spec.chain === 'polygon' ? 'polygon' : 'bnb', isTestnetNetwork(flags.network));
-
-  let gas: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
-  try {
-    gas = await payoutGas(rpc, owner, gasPriceCap(env));
-  } catch (e) {
-    if (e instanceof EvmBroadcastError) throw new ApiError(502, e.code);
-    throw e;
+  const result = await sendOneEvmPayout(env, spec, { id, address, amountMicro, attempt });
+  if (result.ok) {
+    return json({
+      ok: true, txid: result.txid, withdrawal: result.withdrawal,
+      explorer: result.explorer, nonce: result.nonce, maxGasCost: result.maxCostWei.toString(),
+    });
   }
-
-  // «Нечем платить» говорим сразу и ничего не подписываем.
-  const wallet = await evmHotWalletState(rpc, spec.contract, owner, amountMicro, gasCostWei(gas.maxFeePerGas), spec.chain);
-  if (wallet.blocker) {
+  if (result.kind === 'blocked') {
+    // 409, а не 502: ничего не сломалось, просто нечем платить. Заявка остаётся
+    // `reserved`, деньги с баланса игрока уже списаны и не потеряны.
     return json({
       ok: false,
-      error: wallet.blocker,
+      error: result.code,
       withdrawal: { id, status: 'reserved', amount: formatMicroUsdt(amountMicro) },
-      wallet: {
-        address: wallet.address, usdt: wallet.usdt, shortfall: wallet.shortfall,
-        bnb: wallet.bnb, needBnb: formatBnb(gasCostWei(gas.maxFeePerGas)),
-      },
+      wallet: result.wallet,
     }, 409);
   }
+  throw new ApiError(result.http, result.code);
+}
 
-  let reservation: { nonce: number; key: string } | null = null;
-  // Отправляли ли мы что-то в сеть: после успешной отправки замок держать НЕЧЕГО,
-  // он уже «израсходован» самим nonce. Освобождать его можно только до отправки.
-  let broadcastStarted = false;
-  try {
-    reservation = await reserveNonce(env.DB, rpc, chainId, owner, Date.now());
-    const sent = await sendUsdtEvm(rpc, evmSignerClient(env), {
-      owner, recipient, amountMicro, contract: spec.contract, chainId, chain: spec.chain,
-      nonce: reservation.nonce, maxGasPriceWei: gasPriceCap(env),
-    });
-    broadcastStarted = true;
-    const updated = await markBroadcast(env.DB, id, { txid: sent.txid, attempt }, Date.now());
+/**
+ * Отправить очередь целиком: то же самое, что кнопка на каждой заявке, но одним
+ * вызовом и в том же порядке. Нужен, чтобы «выплатить 300 заявок» не означало
+ * «300 нажатий»: оператор жмёт один раз, дальше — идеальный ключ по заявке и
+ * тот же замок на nonce, что и при ручной отправке.
+ *
+ * `dryRun: true` по умолчанию — как у сбора: сначала список того, что уйдёт,
+ * потом само действие. Реальная отправка требует `confirm: "PAY"`.
+ */
+export async function adminPaySendQueue(request: Request, env: Env): Promise<Response> {
+  requireOwner(await requireAdmin(request, env));
+  if (!(await ensurePaySchema(env.DB))) throw new ApiError(503, 'pay_unavailable');
+  const flags = payFlags(env);
+  if (!flags.payments) throw new ApiError(503, 'payments_disabled');
+  if (!flags.payouts) throw new ApiError(503, 'payouts_disabled');
+
+  const body = await readJsonObject(request);
+  const dryRun = body.dryRun !== false;
+  const limit = Number.isFinite(Number(body.limit)) ? Math.max(1, Math.min(50, Number(body.limit))) : undefined;
+  const queue = await pendingPayoutQueue(env.DB, evmEnabledChains(env), limit);
+  if (dryRun) {
     return json({
-      ok: true, txid: sent.txid, withdrawal: updated,
-      explorer: spec.txUrl(sent.txid), nonce: sent.nonce, maxGasCost: sent.maxCostWei.toString(),
-    });
-  } catch (e) {
-    // В сеть ничего не ушло — замок освобождаем, иначе этот nonce зарезервирован
-    // навечно и следующая отправка уйдёт с номером через один.
-    if (reservation && !broadcastStarted) await releaseNonce(env.DB, reservation.key);
-    if (e instanceof EvmBroadcastError) {
-      await markBroadcast(env.DB, id, { attempt, error: e.message }, Date.now()).catch(() => null);
-      throw new ApiError(502, e.code);
-    }
-    if (e instanceof PayoutError) throw new ApiError(409, e.code);
-    throw e;
+      ok: true,
+      dryRun: true,
+      confirm: PAYOUT_QUEUE_CONFIRM,
+      runLimit: PAYOUT_RUN_LIMIT,
+      queue: queue.map((row) => ({
+        id: row.id, chain: row.chain ?? flags.chain, amount: formatMicroUsdt(Number(row.amount_micro)),
+      })),
+      flags: { payouts: flags.payouts, autorun: flags.autorun, network: flags.network },
+    }, 200, { 'Cache-Control': 'no-store' });
   }
+  if (String(body.confirm ?? '') !== PAYOUT_QUEUE_CONFIRM) throw new ApiError(400, 'confirm_required');
+  // Пустой прогон — отказ, а не `ok: true` с нулями: «нажал „отправить очередь“,
+  // сервер сказал ok, а игрок всё ещё без денег» — это тот случай, когда оператор
+  // потом ищет проблему не там. Просмотр (`dryRun`) пустую очередь показывает честно.
+  if (!queue.length) throw new ApiError(409, 'payout_queue_empty');
+
+  const report = await runEvmPayoutQueue(env, { limit, flags });
+  console.log('pay payout queue run', report);
+  return json({ ok: true, dryRun: false, ...report, summary: formatPayoutQueueReport(report) },
+    200, { 'Cache-Control': 'no-store' });
+}
+
+/** Сколько сетей EVM включено — для очереди выплат (TRON платит другой путь). */
+function evmEnabledChains(env: Env): PayChain[] {
+  return enabledChains(env).chains.filter((c) => c === 'bsc' || c === 'polygon');
 }
 
 /**
@@ -702,16 +718,8 @@ async function sendEvmPayout(
  */
 async function evmPrizeBalances(env: Env, owner: string): Promise<{ usdtMicro: number; trxSun: number }> {
   const spec = chainSpec(env, payFlags(env));
-  const balances = await evmAccountBalances(evmRpcFor(env), spec.contract, owner, spec.chain);
+  const balances = await evmAccountBalances(evmRpcFor(env, fetch, spec), spec.contract, owner, spec.chain);
   return { usdtMicro: balances.usdtMicro, trxSun: Number(balances.gasWei / 10n ** 10n) };
-}
-
-/** Потолок ставки газа: заградитель против «нода посоветовала 500 gwei». */
-function gasPriceCap(env: Env): bigint {
-  const raw = String(env.PAY_MAX_GAS_PRICE_WEI ?? '').trim();
-  if (!/^\d{1,24}$/.test(raw)) return DEFAULT_MAX_GAS_PRICE_WEI;
-  const cap = BigInt(raw);
-  return cap > 0n ? cap : DEFAULT_MAX_GAS_PRICE_WEI;
 }
 
 // --- План сбора (sweep): только чтение ---------------------------------------
@@ -724,13 +732,25 @@ export async function adminPaySweepPlan(request: Request, env: Env): Promise<Res
   await requireAdmin(request, env);
   if (!(await ensurePaySchema(env.DB))) throw new ApiError(503, 'pay_unavailable');
   const flags = payFlags(env);
-  const spec = chainSpec(env, flags);
+  // `?chain=` важнее активной цепи, и он обязан доходить до выбора ноды: план на
+  // одной сети, а `#sweep-chain` в админке показывает другую — это «всё собрано»
+  // там, где ничего не собирали. Без параметра — активная цепь (историческое
+  // поведение: на сборке с `PAY_CHAIN=tron` план остаётся TRON'овским).
+  const requested = new URL(request.url).searchParams.get('chain');
+  if (requested !== null && requested !== '' && parsePayChain(requested) === null) throw new ApiError(400, 'bad_chain');
+  const spec = requested ? chainSpecFor(env, parsePayChain(requested)!, flags) : chainSpec(env, flags);
   const destination = String(env.PAY_HOT_ADDRESS ?? '').trim();
 
   if (spec.chain !== 'tron') {
+    // Конфигурация проверяется ДО первого запроса в сеть — как в `/admin/pay/sweep/run`.
+    // Иначе «сеть не настроена» доходит до оператора как 500 internal из неперехваченного
+    // `BroadcastError`, а это ровно тот случай, когда ищут причину не там.
+    if (!spec.contract || !spec.apiBase) throw new ApiError(503, 'chain_not_configured');
     const plan = await evmSweepPlan({
       db: env.DB,
-      rpc: evmRpcFor(env),
+      // Нода — СПЕКА плана: `evmRpcFor(env)` без аргумента берёт активную цепь, и
+      // на сборке с `PAY_CHAIN=bsc` polygon-план читал бы балансы через BNB-узел.
+      rpc: evmRpcFor(env, fetch, spec),
       contract: spec.contract,
       network: flags.network,
       chain: spec.chain,
@@ -745,6 +765,7 @@ export async function adminPaySweepPlan(request: Request, env: Env): Promise<Res
       ok: true,
       flags: { sweep: flags.sweep, payouts: flags.payouts, network: flags.network, chain: spec.chain },
       plan: { ...plan, totals: { ...plan.totals, gasWei: plan.totals.gasWei.toString(), gasNeededWei: plan.totals.gasNeededWei.toString(), feePerSweepWei: plan.totals.feePerSweepWei.toString() }, rows: plan.rows.map((row) => ({ ...row, gasWei: row.gasWei.toString() })), display: formatSweepTotals(plan) },
+      executor: { wired: true, route: 'POST /admin/pay/sweep/run', confirm: SWEEP_CONFIRM, runLimit: SWEEP_RUN_LIMIT },
     }, 200, { 'Cache-Control': 'no-store' });
   }
 
@@ -759,6 +780,17 @@ export async function adminPaySweepPlan(request: Request, env: Env): Promise<Res
   return json({
     ok: true,
     flags: { sweep: flags.sweep, payouts: flags.payouts, network: flags.network, chain: spec.chain },
+    // Явный маркер, а не молчание: у TRON-сбора есть ПЛАН (посмотреть, что лежит
+    // на адресах), но нет исполнителя — `/admin/pay/sweep/run` принимает только
+    // `bsc` и `polygon` и отвечает `400 bad_chain` на `tron`. Без этой строки
+    // «план посчитан» читается как «можно нажать собрать», а нажать нечем.
+    // Рельс заморожен (docs/CHAINS.md), удаление — шаг 11.
+    executor: {
+      wired: false,
+      code: 'tron_sweep_not_wired',
+      hint: 'TRON: план чтения, подпись и отправка не подключены; сбор исполняется только в bsc и polygon',
+      chains: ['bsc', 'polygon'],
+    },
     plan,
   }, 200, { 'Cache-Control': 'no-store' });
 }
@@ -820,6 +852,10 @@ export async function adminPaySweepRun(request: Request, env: Env): Promise<Resp
       confirm: String(body.confirm ?? ''),
       address: address || undefined,
       now: Date.now(),
+      // Потолок ставки — своей сети: 20 gwei для Polygon означали бы, что сбор
+      // падает `gas_price_too_high` на каждом адресе, а выглядит это как «газа
+      // не хватает», хотя газа хватает.
+      maxGasPriceWei: maxGasPriceWei(chain, env.PAY_MAX_GAS_PRICE_WEI),
     });
     // Ссылки строит сервер: `txUrl`/`addressUrl` знает конфигурация сети, а
     // клиент их не должен ни восстанавливать, ни угадывать.

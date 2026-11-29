@@ -55,6 +55,9 @@ export interface SignerEnv {
   SIGNER_EVM_CHAIN_IDS?: string;
   /** Потолок газа на транзакцию, wei. Выше — отказ: сеть дороже перевода. */
   SIGNER_EVM_MAX_GAS_WEI?: string;
+  /** То же по сети: `SIGNER_EVM_MAX_GAS_WEI_BNB` / `_POL` (см. `gasCapWei`). */
+  SIGNER_EVM_MAX_GAS_WEI_BNB?: string;
+  SIGNER_EVM_MAX_GAS_WEI_POL?: string;
   /** Потолок `gasLimit`. BEP-20 `transfer` стоит ~55k; миллион значит «в теле что-то не то». */
   SIGNER_EVM_MAX_GAS_LIMIT?: string;
   /**
@@ -87,6 +90,14 @@ const MAX_RAW_HEX = 8192;
 /** Значения в JSON приходят строками: BigInt в `JSON.stringify` не существует. */
 const DECIMAL_RE = /^\d{1,78}$/;
 const DEFAULT_MAX_GAS_WEI = 20_000_000_000n; // 20 gwei
+/**
+ * Потолок Polygon. `20 gwei` было верно, пока сеть была одна: USDT-перевод в
+ * Polygon стоит 30–100 gwei, и с общим лимитом каждая polygon-выплата падала бы
+ * `gas_price_too_high` — на стороне Signer, то есть «отказ подписи», что выглядит
+ * как сломанный Worker. Значение обязан держать тем же и Worker
+ * (`PAY_MAX_GAS_PRICE_WEI`): лимиты на одной стороне — это способ разойтись.
+ */
+const DEFAULT_MAX_GAS_WEI_POLYGON = 300_000_000_000n; // 300 gwei
 const DEFAULT_MAX_GAS_LIMIT = 200_000n;
 
 function json(data: unknown, status = 200): Response {
@@ -181,6 +192,18 @@ function decimal(value: unknown, field: string): bigint {
   return BigInt(text);
 }
 
+/**
+ * Потолок ставки газа для сети: `SIGNER_EVM_MAX_GAS_WEI_BNB` / `_POL`, с откатом
+ * на общий `SIGNER_EVM_MAX_GAS_WEI` и на дефолт цепи.
+ */
+function gasCapWei(env: SignerEnv, key: 'bnb' | 'polygon'): bigint {
+  const perChain = String(env[`SIGNER_EVM_MAX_GAS_WEI_${key === 'polygon' ? 'POL' : 'BNB'}`] ?? '').trim();
+  const shared = String(env.SIGNER_EVM_MAX_GAS_WEI ?? '').trim();
+  const text = perChain || shared;
+  if (!text) return key === 'polygon' ? DEFAULT_MAX_GAS_WEI_POLYGON : DEFAULT_MAX_GAS_WEI;
+  return decimal(text, 'gas_cap');
+}
+
 function chainIdAllowed(env: SignerEnv, chainId: bigint): boolean {
   const list = String(env.SIGNER_EVM_CHAIN_IDS ?? '56')
     .split(',').map((x) => x.trim()).filter((x) => x.length > 0);
@@ -256,16 +279,20 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
   // превращается в «сумма в теле не совпадает» на живой Polygon — то есть выплата
   // встанет, а причина будет выглядеть как подделка.
   let chain: PayChain = 'bsc';
+  // Имя сети держим в ОТДЕЛЬНОЙ переменной: `key` в этом обработчике — приватный
+  // ключ, и `gasCapWei(env, key)` молча читал бы потолок из hex-ключа.
+  let chainKey: 'bnb' | 'polygon' = 'bnb';
   try {
     chainId = decimal(raw.chainId, 'chain_id');
     if (!chainIdAllowed(env, chainId)) return fail('chain_not_allowed', 400);
-    const key = evmKeyByChainId(Number(chainId));
+    const found = evmKeyByChainId(Number(chainId));
     // Число сети вне списка известных — отказ: мы не знаем ни контракта, ни
     // шкалы этой сети, а «попробуем наугад» для подписи ключом горячего кошелька
     // не бывает.
-    if (!key) return fail('chain_unknown', 400);
-    chain = key === 'polygon' ? 'polygon' : 'bsc';
-    contract = contractOf(env, key);
+    if (!found) return fail('chain_unknown', 400);
+    chainKey = found;
+    chain = found === 'polygon' ? 'polygon' : 'bsc';
+    contract = contractOf(env, found);
   } catch {
     return fail('contract_misconfigured', 503);
   }
@@ -276,7 +303,7 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
     const maxPriorityFeePerGas = decimal(raw.maxPriorityFeePerGas, 'priority_fee');
     const maxFeePerGas = decimal(raw.maxFeePerGas, 'max_fee');
     const gasLimit = decimal(raw.gasLimit, 'gas_limit');
-    const cap = decimal(env.SIGNER_EVM_MAX_GAS_WEI ?? DEFAULT_MAX_GAS_WEI.toString(), 'gas_cap');
+    const cap = gasCapWei(env, chainKey);
     const limitCap = decimal(env.SIGNER_EVM_MAX_GAS_LIMIT ?? DEFAULT_MAX_GAS_LIMIT.toString(), 'gas_limit_cap');
     if (maxFeePerGas > cap) return fail('gas_price_too_high', 400);
     // Нижняя граница — не перестраховка: транзакция с нулевой ставкой или с газом
@@ -420,14 +447,16 @@ export async function handleSignEvmSweep(request: Request, env: SignerEnv): Prom
 
   let chainId = 0n;
   let chain: PayChain = 'bsc';
+  let chainKey: 'bnb' | 'polygon' = 'bnb';
   let contract = '';
   try {
     chainId = decimal(raw.chainId, 'chain_id');
     if (!chainIdAllowed(env, chainId)) return fail('chain_not_allowed', 400);
-    const key = evmKeyByChainId(Number(chainId));
-    if (!key) return fail('chain_unknown', 400);
-    chain = key === 'polygon' ? 'polygon' : 'bsc';
-    contract = contractOf(env, key);
+    const found = evmKeyByChainId(Number(chainId));
+    if (!found) return fail('chain_unknown', 400);
+    chainKey = found;
+    chain = found === 'polygon' ? 'polygon' : 'bsc';
+    contract = contractOf(env, found);
   } catch {
     return fail('contract_misconfigured', 503);
   }
@@ -439,7 +468,7 @@ export async function handleSignEvmSweep(request: Request, env: SignerEnv): Prom
     const maxPriorityFeePerGas = decimal(raw.maxPriorityFeePerGas, 'priority_fee');
     const maxFeePerGas = decimal(raw.maxFeePerGas, 'max_fee');
     const gasLimit = decimal(raw.gasLimit, 'gas_limit');
-    const cap = decimal(env.SIGNER_EVM_MAX_GAS_WEI ?? DEFAULT_MAX_GAS_WEI.toString(), 'gas_cap');
+    const cap = gasCapWei(env, chainKey);
     const limitCap = decimal(env.SIGNER_EVM_MAX_GAS_LIMIT ?? DEFAULT_MAX_GAS_LIMIT.toString(), 'gas_limit_cap');
     // Ноль — не «бесплатно», а «нода врёт»: в сети с нулевой ставкой транзакция
     // не включится, а адрес уже потратил nonce и сбор застрянет в `broadcasting`.

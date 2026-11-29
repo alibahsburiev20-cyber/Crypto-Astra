@@ -272,7 +272,7 @@ describe('Polygon в контуре Signer', () => {
   const POL_ENV = { SIGNER_EVM_CHAIN_IDS: '56,137', SIGNER_EVM_CONTRACT_POL: POL };
 
   /** Тело перевода в Polygon: та же `transfer`, но 6-значная шкала USDT0. */
-  function polBody(over: { amountMicro?: number; dataMicro?: number; chainId?: number; to?: string } = {}) {
+  function polBody(over: { amountMicro?: number; dataMicro?: number; chainId?: number; to?: string; tx?: Partial<TxWire> } = {}) {
     const chainId = over.chainId ?? 137;
     const to = over.to ?? POL;
     const tx: TxWire = {
@@ -284,6 +284,10 @@ describe('Polygon в контуре Signer', () => {
       to,
       value: '0',
       data: transferCalldata(RECIPIENT, microToChainValue(over.dataMicro ?? over.amountMicro ?? AMOUNT, 'polygon')),
+      // `tx` — точечная правка поля (например цены газа). Хеш считается ПОСЛЕ неё,
+      // иначе проверка «подпись под тем же телом» отсекалась бы раньше, чем
+      // проверяется само поле, и тест мерил бы не то.
+      ...over.tx,
     };
     return { tx, signingHash: hashOrEmpty(tx), recipient: RECIPIENT, amountMicro: over.amountMicro ?? AMOUNT };
   }
@@ -297,6 +301,39 @@ describe('Polygon в контуре Signer', () => {
     const { status, body } = await signPol();
     expect(status).toBe(200);
     expect(String(body.signature)).toMatch(/^(0x)?[0-9a-f]{130}$/);
+  });
+
+  it('потолок газа — по сети: 60 gwei для Polygon нормальны, для BNB это отказ', async () => {
+    // Polygon mainnet стоит 30–100 gwei. Если потолок один на все сети и равен
+    // 20 gwei, каждая polygon-выплата падает здесь — и выглядит это как «Signer
+    // сломался», хотя сломано только предположение о цене газа.
+    const ok = await signPol({ tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(ok.status).toBe(200);
+    const tooBig = await signPol({ tx: { maxFeePerGas: '400000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(tooBig.body).toMatchObject({ error: 'gas_price_too_high' });
+    // BNB на той же сборке остаётся при своём лимите: 60 gwei там — отказ.
+    const bsc = await sign({ tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(bsc.body).toMatchObject({ error: 'gas_price_too_high' });
+  });
+
+  it('`SIGNER_EVM_MAX_GAS_WEI_POL` меняет только Polygon, общий лимит — обе сети', async () => {
+    const raised = await signPol(
+      { tx: { maxFeePerGas: '500000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI_POL: '600000000000' },
+    );
+    expect(raised.status).toBe(200);
+    const lowered = await signPol(
+      { tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI_POL: '25000000000' },
+    );
+    expect(lowered.body).toMatchObject({ error: 'gas_price_too_high' });
+    // общий `SIGNER_EVM_MAX_GAS_WEI` обязана работать как раньше (легаси-имя):
+    // сети различаются только когда это сказано явно
+    const shared = await signPol(
+      { tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI: '50000000000' },
+    );
+    expect(shared.body).toMatchObject({ error: 'gas_price_too_high' });
   });
 
   it('Polygon не подписывается, пока его сеть не названа явно', async () => {

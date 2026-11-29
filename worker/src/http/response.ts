@@ -110,6 +110,29 @@ export const STATUS_BY_CODE: Record<string, number> = {
   admin_key_revoked: 403,
   admin_key_expired: 403,
   admin_store_unavailable: 503,
+  // Выплаты (EVM и TRON): `/admin/pay/send`, очередь, cron-автомат. Отказы
+  // приходят не только из `ApiError` — часть их рождает `BroadcastError`
+  // (`pay/evm/broadcast.ts`), `EvmRpcError` (`pay/evm/rpc.ts`) и `PayoutError`
+  // (`pay/payouts.ts`), поэтому список здесь ручной и обязан быть полным: код
+  // вне таблицы означает для оператора 500 `internal`. Держим ровно те коды,
+  // которые сервер отдаёт: мёртвая строка в таблице хуже, чем её отсутствие, —
+  // по ней читают, что такая защита есть.
+  status_changed: 409,
+  bad_txid: 400,
+  bad_attempt: 400,
+  hot_wallet_insufficient_usdt: 409,
+  hot_wallet_no_bnb: 409,
+  hot_wallet_no_trx: 409,
+  nonce_busy: 502,
+  gas_price_too_high: 502,
+  gas_price_missing: 502,
+  chain_id_mismatch: 502,
+  hot_address_mismatch: 502,
+  rpc_unreachable: 503,
+  rpc_timeout: 503,
+  rpc_rate_limited: 503,
+  rpc_limited: 503,
+  rpc_missing: 503,
   owner_only: 403,
   grant_limit: 409,
   bad_label: 400,
@@ -158,6 +181,7 @@ export const STATUS_BY_CODE: Record<string, number> = {
   sweep_in_progress: 409,
   bad_contract: 400,
   bad_destination_chain: 422,
+  payout_queue_empty: 409,
   address_chain_mismatch: 409,
   above_maximum: 422,
   bad_address: 400,

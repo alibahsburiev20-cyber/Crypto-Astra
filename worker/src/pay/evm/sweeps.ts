@@ -35,7 +35,7 @@ import type { EvmRpc } from './rpc';
 import type { PayChain } from '../units';
 
 /** Сколько адресов за один вызов. Больше — это батч, а батч обязан быть чьим-то решением. */
-export const SWEEP_RUN_LIMIT = 5;
+export const SWEEP_RUN_LIMIT = 20;
 
 /** Слово подтверждения записи. Отдельное от `ADJUST`: здесь подписываем чужим ключом. */
 export const SWEEP_CONFIRM = 'SWEEP';

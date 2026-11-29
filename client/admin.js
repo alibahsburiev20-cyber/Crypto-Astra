@@ -159,6 +159,17 @@ const ERROR_TEXT = {
   bad_address: 'Не похож на адрес EVM: нужно 0x и 40 шестнадцатеричных символов.',
   bad_chain: 'Сеть не понята: для сбора бывают bsc и polygon.',
   bad_id: 'Не понят номер записи.',
+  // ── Отправка выплат в сеть (кнопка «В сеть» и очередь) ───────────────────
+  payout_queue_empty: 'Отправлять нечего: в очереди нет зарезервированных заявок по BNB Chain или Polygon (нужен статус «зарезервировано»).',
+  status_changed: 'Заявку изменили, пока вы нажимали (другой админ или cron): отправьте заново со свежими данными.',
+  not_reserved: 'В сеть уходит только заявка в состоянии «зарезервировано»: сначала «reserve».',
+  nonce_busy: 'Прошлая отправка этого кошелька ещё не разобрана: дождитесь её, иначе вторая транзакция встанет на тот же номер.',
+  hot_wallet_insufficient_usdt: 'На горячем кошельке меньше USDT, чем нужно на эту выплату: денег не тронули, заявка осталась зарезервированной.',
+  hot_wallet_no_bnb: 'На горячем кошельке нет нативной монеты на комиссию: занесите BNB (BNB Chain) или POL (Polygon) — и повторяйте.',
+  hot_wallet_no_trx: 'На горячем кошельке нет TRX на комиссию: занесите нативку и повторяйте.',
+  gas_price_too_high: 'Нода советует слишком дорогую комиссию (потолок — PAY_MAX_GAS_PRICE_WEI): транзакцию не подписывали. Повторите позже или поднимите потолок осознанно.',
+  rpc_unreachable: 'Сеть не ответила при подготовке комиссии: ничего не ушло. Повторите позже.',
+  bad_txid: 'Хеш транзакции не похо на настоящие 64 шестнадцатеричных символа: вручную txid вставляют только после того, как увидели перевод в обозревателе.',
   unknown_product: 'Товара с таким id нет: цены и товары читаются с сервера, а не с клиента.',
   not_reserved: 'Покупка уже не в состоянии «забронировано»: повторите операцию со свежими данными.',
   not_found: 'Записи нет: заявка или строка сбора не найдены. Обновите список.',
@@ -275,7 +286,8 @@ async function loadPay() {
   verify.className = ok ? 'ok' : 'error';
   verify.textContent = `${ok ? 'Сходится' : 'Расхождение'}: журнал ${r.ledger?.rows ?? 0} записей`
     + (r.stop ? ' · выплаты на стопе' : ' · стоп-флаг снят')
-    + (data.flags ? ` · payouts: ${data.flags.payouts ? 'вкл' : 'выкл'}` : '');
+    + (data.flags ? ` · payouts: ${data.flags.payouts ? 'вкл' : 'выкл'}` : '')
+    + (data.flags ? ` · автомат выплат (PAY_AUTORUN): ${data.flags.autorun ? 'вкл' : 'выкл'} — ${data.flags.autorun ? 'очередь уходит сама' : 'отправка только кнопкой'}` : '');
 
   // Сеть и курсор сканера — отдельной строкой: по ней видно, что приём встал,
   // ещё до того, как игрок напишет «мне не зачислили».
@@ -296,7 +308,7 @@ async function loadPay() {
   const body = document.createElement('tbody');
   for (const w of data.queue || []) {
     const tr = document.createElement('tr');
-    for (const value of [w.id.slice(0, 10), w.userId.slice(0, 8), w.amount, w.status]) {
+    for (const value of [w.id.slice(0, 10), w.userId.slice(0, 8), w.amount, `${w.status} · ${w.chain || 'tron'}`]) {
       const td = document.createElement('td');
       td.textContent = String(value);
       tr.append(td);
@@ -308,6 +320,18 @@ async function loadPay() {
       b.className = 'ghost';
       b.textContent = action;
       b.addEventListener('click', () => actWithdrawal(w.id, action));
+      actions.append(b);
+    }
+    // «В сеть» — это НЕ ещё один статус: это подпись и отправка. Кнопка есть
+    // только там, где рельс дописан (BNB / Polygon) и только когда заявка
+    // зарезервирована, — иначе оператор жмёт её вслепую и получает «отказ»,
+    // который ничего не объясняет.
+    const evm = w.chain === 'bsc' || w.chain === 'polygon';
+    if (role === 'owner' && evm && w.status === 'reserved') {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = '→ в сеть';
+      b.addEventListener('click', () => sendPayout(w.id));
       actions.append(b);
     }
     tr.append(actions);
@@ -329,6 +353,41 @@ async function loadPay() {
 async function actWithdrawal(id, action) {
   const { status, data } = await call('/admin/pay/withdrawal', { method: 'POST', body: JSON.stringify({ id, action }) });
   setText('#pay-status', status === 200 ? `Заявка ${id.slice(0, 10)}: ${action}.` : `Отказ: ${data.error || status}.`);
+  loadPay();
+}
+
+/** Одна заявка: подпись в Signer и отправка. Ошибка — словами, с кошельком в скобках. */
+async function sendPayout(id) {
+  const { status, data } = await call('/admin/pay/send', { method: 'POST', body: JSON.stringify({ id }) });
+  if (status === 200) {
+    setText('#pay-status', `Ушло в сеть: ${data.txid ? String(data.txid).slice(0, 14) + '…' : ''} ${data.explorer || ''}`);
+    if (data.explorer) window.open(data.explorer, '_blank', 'noopener');
+  } else {
+    const w = data && data.wallet;
+    setText('#pay-status', `Отказ: ${errorText(data, status)}`
+      + (w ? ` На кошельке ${usdt(w.usdt)} USDT, нужно ещё ${usdt(w.shortfall)}.` : ''));
+  }
+  loadPay();
+}
+
+/** Очередь целиком: предпросмотр по кнопке, отправка — только со словом PAY. */
+async function sendQueue(dryRun) {
+  const body = { dryRun };
+  if (!dryRun) {
+    const word = document.getElementById('pay-queue-confirm').value.trim();
+    if (word !== 'PAY') { setText('#pay-status', `Нужно слово PAY: вы вписали «${word}».`); return; }
+    body.confirm = word;
+  }
+  const { status, data } = await call('/admin/pay/send/queue', { method: 'POST', body: JSON.stringify(body) });
+  if (status !== 200) { setText('#pay-status', `Отказ: ${errorText(data, status)}`); return; }
+  if (data.dryRun) {
+    const list = (data.queue || []).map((r) => `${r.id.slice(0, 8)} · ${r.chain} · ${r.amount}`).join(', ') || '—';
+    setText('#pay-sendqueue-preview', `Отправим (${(data.queue || []).length}): ${list}. Подтвердите словом ${data.confirm}.`);
+    document.getElementById('pay-queue-confirm-wrap').hidden = false;
+  } else {
+    setText('#pay-status', `Очередь: ${data.summary || 'проход пустой'}.`);
+    document.getElementById('pay-queue-confirm-wrap').hidden = true;
+  }
   loadPay();
 }
 
@@ -651,6 +710,10 @@ $('#invite-copy').addEventListener('click', () => {
 });
 $('#pay-stop').addEventListener('click', () => setStop(true));
 $('#pay-resume').addEventListener('click', () => setStop(false));
+$('#pay-queue-preview').addEventListener('click', () => sendQueue(true));
+$('#pay-queue-send').addEventListener('click', () => sendQueue(false));
+$('#pay-queue-send').hidden = role !== 'owner';
+$('#pay-queue-preview').hidden = role !== 'owner';
 
 async function grant() {
   const player = $('#grant-player').value.trim();
