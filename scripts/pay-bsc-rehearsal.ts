@@ -47,6 +47,7 @@ import { buildPayoutTx, PAYOUT_GAS_LIMIT, payoutGas, sendUsdtEvm, type EvmSigner
 import { applyEvmPayoutConfirmations, nonceKey, releaseNonce, reserveNonce, verifyPayout } from '../worker/src/pay/evm/payouts';
 import { approveWithdrawal, markBroadcast, minWithdrawMicro, requestWithdrawal, reserveWithdrawal } from '../worker/src/pay/payouts';
 import { evmSweepPlan } from '../worker/src/pay/evm/sweep';
+import { formatPayoutQueueReport, pendingPayoutQueue, runEvmPayoutQueue } from '../worker/src/pay/evm/payoutSend';
 import { deriveEvmKey } from '../worker/src/pay/evm/derivation';
 import { evmAddressFromPrivateKey, toChecksumAddress } from '../worker/src/pay/evm/address';
 import { keccak256, keccak256Hex } from '../worker/src/pay/crypto/keccak';
@@ -701,6 +702,81 @@ async function main(): Promise<number> {
   }).checks);
   report('реестр', ledger.brokenAt ? 'fail' : 'ok', `записей ${ledger.rows}, разрывов ${ledger.brokenAt ?? 'нет'}, сверок баланса с журналом: расхождений ${ledger.mismatches.length}`);
 
+  // 16. Автомат очереди. Кнопка «Отправить очередь» и cron `PAY_AUTORUN` вызывают
+  // ОДНУ функцию (`pay/evm/payoutSend.runEvmPayoutQueue`), и прогон обязан
+  // показать, что она проходит путь «газ → баланс кошелька → замок nonce →
+  // подпись → отправка → квитанция» сама, без админа. Смысл шага — не деньги, а
+  // «то, что мы включаем в бою, работает в этом же коде»: проверять отдельно
+  // кнопку и отдельно автомат — значит однажды обнаружить, что в cron проверку
+  // забыли.
+  if (!args.loopback || !loop) {
+    report('автомат очереди', 'skip', 'шаг прогоняется только в --loopback: в реальной сети он отправил бы перевод по-настоящему');
+  } else {
+    // 16.1. Уже отправленная заявка не должна оставаться в очереди: иначе
+    // «отправить всё» второй раз платит по тому же резерву.
+    const afterSend = await pendingPayoutQueue(db, [spec.chain], 5);
+    report('очередь после отправки', afterSend.length === 0 ? 'ok' : 'fail',
+      afterSend.length === 0
+        ? 'заявка, ушедшая в сеть, из очереди пропала: повтор кнопки платит только по новым `reserved`'
+        : `в очереди висит ${afterSend.length} строк после отправки (${afterSend.map((r) => r.id).join(', ')}) — «отправить всё» повторило бы платёж`);
+
+    // 16.2. Свежий резерв, который никто руками не трогал, — единственное, что
+    // автомат имеет право отправить.
+    const qMicro = minMicro;
+    const qRaw = microToRaw(qMicro, chainDecimals);
+    loop.fund(player.address, qRaw);
+    loop.mine(spec.confirmations + 1);
+    // Сканер обязана прогнать по новому окну: `applyEvmDeposits` зачисляет то, что
+    // уже лежит в `pay_chain_events`, а событие в неё кладёт именно `scanEvmBlocks`.
+    await scanEvmBlocks(db, {
+      rpc: node, contract, chain: spec.chain, confirmations: spec.confirmations,
+      addresses: scanAddresses, blocksPerPass: args.blocks,
+    }, Date.now());
+    await applyEvmDeposits(db, contract, Date.now(), 100, spec.chain);
+    const credited = await payBalanceMicro(db, 'u_player');
+    let queueId = '';
+    let queueReport = '';
+    let queueOk = false;
+    if (credited < qMicro) {
+      report('автомат очереди', 'skip', `зачислено ${formatUsdt(credited)} USDT, на автомат нужно ${formatUsdt(qMicro)} USDT — резерва не хватает`);
+    } else {
+      const q = await requestWithdrawal(db, {
+        userId: 'u_player', chain: spec.chain, address: player.address, amountMicro: qMicro, idemKey: 'rehearsal-wd-auto-1',
+      }, Date.now());
+      queueId = q.withdrawal.id;
+      await approveWithdrawal(db, queueId, Date.now());
+      await reserveWithdrawal(db, queueId, Date.now());
+      // Кошелёк обязан быть готов платить: иначе шаг закончится
+      // `hot_wallet_insufficient_usdt` и про «подпись и сеть» ничего не скажет.
+      loop.usdt.set(hot.toLowerCase(), (loop.usdt.get(hot.toLowerCase()) ?? 0n) + qRaw * 2n);
+      const queueEnv = {
+        ...env,
+        DB: db,
+        PAY_HOT_ADDRESS: hot,
+        // Только на время шага: в `buildEnv` эти флаги намеренно выключены, и
+        // прогон не имеет права притворяться включённым контуром вне loopback.
+        PAYMENTS_ENABLED: 'on', PAYOUTS_ENABLED: 'on', PAY_AUTORUN: 'on',
+        SIGNER: {}, SIGNER_TOKEN: 'rehearsal-loopback',
+      } as unknown as Parameters<typeof runEvmPayoutQueue>[0];
+      const report0 = await runEvmPayoutQueue(queueEnv, {
+        limit: 2,
+        deps: {
+          rpc: node as never,
+          signer: localSigner(hotKey, {
+            contract, chainIds: [chainId], maxTxMicro: Number(env.SIGNER_MAX_TX_MICRO ?? '100000000'),
+          }),
+        },
+      });
+      loop.mine(spec.confirmations);
+      const verified = await verifyPayout({ db, rpc: node as never, confirmations: spec.confirmations, withdrawalId: queueId, now: Date.now() });
+      const row = await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?').bind(queueId).first<{ status: string; txid: string }>();
+      queueReport = formatPayoutQueueReport(report0);
+      queueOk = !report0.stopped && report0.sent === 1 && verified === 'confirmed' && row?.status === 'confirmed';
+      report('автомат очереди', queueOk ? 'ok' : 'fail',
+        `${queueReport}; заявка ${queueId} → ${row?.status ?? '?'}, txid ${row?.txid ? 'есть' : 'нет'}${queueOk ? ' — cron с `PAY_AUTORUN=on` прошёл бы этот же путь' : ''}`);
+    }
+  }
+
   return finish(cfg.gasSymbol);
 }
 
@@ -717,7 +793,14 @@ function finish(gasSymbol = 'BNB'): number {
   console.log(`Газ — монета своей сети (${gasSymbol}); USDT — токен сети, а не нативка.`);
   console.log('Путь целиком: адрес игрока → перевод USDT в сети → eth_getLogs → pay_chain_events → зачисление в pay_ledger → покупка → заявка → подпись → eth_sendRawTransaction → квитанция → confirmed.');
   const sent = results.find((r) => r.step === 'отправка в сеть');
-  console.log(`Отправка в сеть: ${sent?.status === 'ok' ? 'была' : 'не была'}. Этот прогон не включает PAYOUTS_ENABLED/SWEEP_ENABLED и не платит реальные деньги: решение о флагах остаётся за владельцем.`);
+  console.log(`Отправка в сеть: ${sent?.status === 'ok' ? 'была' : 'не была'}. Этот прогон не включает PAYOUTS_ENABLED/SWEEP_ENABLED в окружении и не платит реальные деньги: решение о флагах остаётся за владельцем.`);
+  // Шаги прогона, которым флаги нужны по смыслу, включают их сами и только в
+  // loopback — врать про это в итоговой строке нельзя, иначе «прогон зелёный, а
+  // флаги выключены» читается как «автомат никто не трогал».
+  const auto = results.find((r) => r.step === 'автомат очереди');
+  if (auto?.status === 'ok') {
+    console.log('Шаг «автомат очереди» поднимал PAYOUTS_ENABLED + PAY_AUTORUN локально, на подставной ноде: в бою эти флаги не включают себя сами.');
+  }
   if (summary.skipped > 0) {
     console.log('Непроверенное ногами (сеть/контракт/газ) не становится «OK» от того, что скрипт зелёный. Полный ответ — только в тестнете с задеплоенным токеном, тестовыми USDT у игрока и тестовой нативкой (BNB или POL) у кошелька.');
   }

@@ -5,9 +5,10 @@
 // ни открыть, ни оплатить.
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
-  DEFAULT_DAILY_REQUEST_BUDGET as LIMIT, MODE_THRESHOLDS, consumeRequest, dailyBudget,
-  flushUsage, isBlocked, modeForUsed, peekBudget, resetCounterForTests, resetOpsSchemaForTests,
-  routeClass, secondsUntilReset, utcDay,
+  DEFAULT_DAILY_REQUEST_BUDGET as LIMIT, DEFAULT_DAILY_WORK_BUDGET, MODE_THRESHOLDS,
+  consumeRequest, dailyBudget, ensureOpsSchema, flushUsage, isBlocked, modeForLoad, modeForUsed,
+  peekBudget, resetCounterForTests, resetOpsSchemaForTests, routeClass, secondsUntilReset,
+  utcDay, workBudget,
 } from '../../src/ops/budget';
 import { makeD1 } from '../helpers/d1';
 
@@ -135,6 +136,83 @@ describe('учёт запросов', () => {
     expect(state.used).toBe(10);
     expect(state.mode).toBe('sleep');
     expect(state.remaining).toBe(0);
+  });
+
+  it('действие и запрос — разные линейки: пачка из 10 операций стоит 1 запрос', async () => {
+    const { db } = makeD1();
+    // Как это считает воркер: `/batch` списывает 1 запрос и 0 действий, а
+    // каждая операция внутри — 0 запросов и 1 действие.
+    await consumeRequest(db, DAY, 100, 100, { requests: 1, work: 0 });
+    let state = await consumeRequest(db, DAY, 100, 100, { requests: 0, work: 1 });
+    for (let i = 0; i < 9; i += 1) {
+      state = await consumeRequest(db, DAY + i, 100, 100, { requests: 0, work: 1 });
+    }
+    expect(state.used).toBe(1);
+    expect(state.work).toBe(10);
+    expect(state.mode).toBe('full');
+    // До деградации по действиям далеко: лимит 100, использовано 10.
+    expect(state.workLimit).toBe(100);
+  });
+
+  it('действия кончились раньше запросов — режим считается по действиям', async () => {
+    const { db } = makeD1();
+    let state = await consumeRequest(db, DAY, 1000, 10, { requests: 1, work: 0 });
+    for (let i = 0; i < 10; i += 1) {
+      state = await consumeRequest(db, DAY + i, 1000, 10, { requests: 0, work: 1 });
+    }
+    // Десять действий из десяти = 100 %, хотя запросов — один из тысячи.
+    expect(state.used).toBe(1);
+    expect(state.mode).toBe('sleep');
+  });
+
+  it('оба счётчика доезжают до D1 одной записью', async () => {
+    const { db } = makeD1();
+    await ensureOpsSchema(db);
+    for (let i = 0; i < 5; i += 1) await consumeRequest(db, DAY + i, 1000, 1000, { requests: 1, work: 4 });
+    await flushUsage(db, DAY);
+    const row = await db.prepare('SELECT requests, work FROM ops_usage WHERE day = ?')
+      .bind(utcDay(DAY)).first<{ requests: number; work: number }>();
+    expect(row).toMatchObject({ requests: 5, work: 20 });
+  });
+
+  it('база без колонки work чинится на ходу, а не роняет счётчик', async () => {
+    const { db, raw } = makeD1();
+    // Ровно то, что лежит на проде после миграции 0012: таблицы со `work` нет.
+    raw.exec(`CREATE TABLE ops_usage (
+      day TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+    )`);
+    raw.exec(`INSERT INTO ops_usage (day, requests, updated_at) VALUES ('2026-11-17', 7, 1)`);
+    resetOpsSchemaForTests();
+    await ensureOpsSchema(db);
+    const state = await consumeRequest(db, DAY, 1000, 1000, { requests: 1, work: 3 });
+    expect(state.used).toBe(8);
+    expect(state.work).toBe(3);
+  });
+});
+
+describe('бюджет действий и режим по худшему счётчику', () => {
+  it('мусор и пусто = 100 000, как у запросов', () => {
+    expect(workBudget(undefined)).toBe(DEFAULT_DAILY_WORK_BUDGET);
+    expect(workBudget('')).toBe(DEFAULT_DAILY_WORK_BUDGET);
+    expect(workBudget('нет')).toBe(DEFAULT_DAILY_WORK_BUDGET);
+    expect(workBudget('250000')).toBe(250000);
+  });
+
+  it('режим — худшая из двух долей', () => {
+    expect(modeForLoad(10, LIMIT, 10, LIMIT)).toBe('full');
+    // Запросы на 10 %, действия на 96 % → sleep, хотя до лимита запросов далеко.
+    expect(modeForLoad(LIMIT * 0.1, LIMIT, LIMIT * 0.96, LIMIT)).toBe('sleep');
+    expect(modeForLoad(LIMIT * 0.7, LIMIT, 0, LIMIT)).toBe('thrifty');
+    expect(modeForLoad(0, LIMIT, LIMIT * 0.85, LIMIT)).toBe('lite');
+  });
+
+  it('peek видит действия, накопленные в памяти изолята', async () => {
+    const { db } = makeD1();
+    await ensureOpsSchema(db);
+    for (let i = 0; i < 6; i += 1) await consumeRequest(db, DAY + i, 1000, 1000, { requests: 0, work: 3 });
+    const state = await peekBudget(db, DAY, 1000, 1000);
+    expect(state.used).toBe(0);
+    expect(state.work).toBe(18);
   });
 
   it('сломанная база не мешает считать и не бросает', async () => {

@@ -5,7 +5,7 @@
 
 import type { Env } from '../env';
 import {
-  consumeRequest, dailyBudget, blockedCode, isBlocked, peekBudget, routeClass, secondsUntilReset,
+  consumeRequest, dailyBudget, blockedCode, isBlocked, peekBudget, routeClass, secondsUntilReset, workBudget,
 } from './budget';
 
 export const MODE_HEADER = 'X-Astra-Mode';
@@ -33,7 +33,9 @@ export async function withBudget(
     // мониторинг и клиент понимают, что происходит.
     let criticalMode: string = 'full';
     try {
-      const peeked = await peekBudget(env.DB, now, dailyBudget(env.REQUEST_BUDGET));
+      const peeked = await peekBudget(
+        env.DB, now, dailyBudget(env.REQUEST_BUDGET), workBudget(env.WORK_BUDGET),
+      );
       criticalMode = peeked.mode;
     } catch { /* счётчик недоступен — не врём, но и не падаем */ }
     const res = await run();
@@ -42,7 +44,15 @@ export async function withBudget(
 
   let mode: string = 'full';
   try {
-    const state = await consumeRequest(env.DB, now, dailyBudget(env.REQUEST_BUDGET));
+    // Пачка платит за запрос ОДИН раз — ровно как её считает Cloudflare. Стоимость
+    // её операций (обращения к миру) списывается внутри `/batch` в счётчик `work`:
+    // там их видно поштучно. Считать здесь и то, и другое — значит штрафовать
+    // клиента за то, что он экономит наши запросы.
+    const isBatch = url.pathname === '/batch' && request.method === 'POST';
+    const state = await consumeRequest(
+      env.DB, now, dailyBudget(env.REQUEST_BUDGET), workBudget(env.WORK_BUDGET),
+      { requests: 1, work: isBatch ? 0 : 1 },
+    );
     mode = state.mode;
     if (isBlocked(state.mode, klass)) {
       const retryAfter = secondsUntilReset(now);

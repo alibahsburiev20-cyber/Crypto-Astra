@@ -52,6 +52,22 @@ export function balanceOfCalldata(address: string): string {
   return `0x${BALANCE_OF_SELECTOR}${pad32(toChecksumAddress(address).slice(2))}`;
 }
 
+/**
+ * Сырое значение баланса → micro, где НОЛЬ — законный ответ.
+ *
+ * `chainValueToMicro` на нуле кидает `amount_below_precision`, и правильно делает
+ * для СУММЫ (зачислить ноль нельзя). Для БАЛАНСА ноль — это не ошибка, а факт:
+ * адрес пуст. Через «суммовый» пересчёт пустой адрес превращался в «мы не
+ * прочитали балансы», и дальше: план сбора помечал каждый адрес `unreadable`,
+ * «нечем платить» не называлось причиной, а `evmHotWalletState` на ошибке чтения
+ * отдаёт `blocker: null` — то есть «платить можно». Пустой кошелёк — самый
+ * частый случай в очереди, и он обязан читаться как «0», а не как «не знаем».
+ */
+export function balanceWordToMicro(word: bigint, chain: PayChain): number {
+  if (word <= 0n) return 0;
+  return chainValueToMicro(word.toString(), chain);
+}
+
 /** Два баланса адреса одним батчем: нода видит один запрос, мы — одну цену лимитов. */
 /** Нужны ровно два метода — поэтому `Pick`, а не весь клиент: тесты подделывают их,
  * не изображая всю RPC. */
@@ -68,7 +84,7 @@ export async function evmAccountBalances(
   // Шкала берётся СЕТЬЮ, а не контрактом: `balanceOf` на 6-значном USDT0 в
   // Polygon, прочитанный как 18-значный BSC-USD, — «на кошельке 0.000000000005
   // USDT», то есть «платить нечем» там, где деньги есть.
-  return { usdtMicro: chainValueToMicro(parseBalanceWord(token).toString(), chain), gasWei: native };
+  return { usdtMicro: balanceWordToMicro(parseBalanceWord(token), chain), gasWei: native };
 }
 
 export function formatBnb(wei: bigint): string {
@@ -104,7 +120,7 @@ export async function usdtBalanceMicro(
   chain: PayChain = 'bsc',
 ): Promise<number> {
   const word = await rpc.call(contract, balanceOfCalldata(address));
-  return chainValueToMicro(parseBalanceWord(word).toString(), chain);
+  return balanceWordToMicro(parseBalanceWord(word), chain);
 }
 
 export interface EvmHotWalletState {

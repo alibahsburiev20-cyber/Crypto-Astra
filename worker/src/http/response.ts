@@ -110,6 +110,29 @@ export const STATUS_BY_CODE: Record<string, number> = {
   admin_key_revoked: 403,
   admin_key_expired: 403,
   admin_store_unavailable: 503,
+  // Выплаты (EVM и TRON): `/admin/pay/send`, очередь, cron-автомат. Отказы
+  // приходят не только из `ApiError` — часть их рождает `BroadcastError`
+  // (`pay/evm/broadcast.ts`), `EvmRpcError` (`pay/evm/rpc.ts`) и `PayoutError`
+  // (`pay/payouts.ts`), поэтому список здесь ручной и обязан быть полным: код
+  // вне таблицы означает для оператора 500 `internal`. Держим ровно те коды,
+  // которые сервер отдаёт: мёртвая строка в таблице хуже, чем её отсутствие, —
+  // по ней читают, что такая защита есть.
+  status_changed: 409,
+  bad_txid: 400,
+  bad_attempt: 400,
+  hot_wallet_insufficient_usdt: 409,
+  hot_wallet_no_bnb: 409,
+  hot_wallet_no_trx: 409,
+  nonce_busy: 502,
+  gas_price_too_high: 502,
+  gas_price_missing: 502,
+  chain_id_mismatch: 502,
+  hot_address_mismatch: 502,
+  rpc_unreachable: 503,
+  rpc_timeout: 503,
+  rpc_rate_limited: 503,
+  rpc_limited: 503,
+  rpc_missing: 503,
   owner_only: 403,
   grant_limit: 409,
   bad_label: 400,
@@ -124,6 +147,50 @@ export const STATUS_BY_CODE: Record<string, number> = {
   player_already_closed: 409,
   player_has_funds: 409,
   pay_unavailable: 503,
+  // Ручная корректировка USDT из админки (`POST /admin/pay/adjust`). Статусы
+  // совпадают с `pay/adjust.ts:adjustStatus`: карта и маршрут не имеют права
+  // расходиться, иначе «код → статус» приходится угадывать по логам.
+  bad_idem_key: 400,
+  amount_too_big: 422,
+  payments_disabled: 503,
+  balance_below_zero: 409,
+  below_pending_withdrawals: 409,
+  idem_conflict: 409,
+  // Конфигурация денежного контура и сбор USDT (`/admin/pay/sweep/*`). Эти коды
+  // маршрут отдаёт с явным статусом; строки нужны для «не ApiError» пути — без
+  // них отказ конфигурации превращается в 500, и оператор вместо «не задан
+  // PAY_HOT_ADDRESS» читает «internal».
+  hot_wallet_missing: 503,
+  usdt_contract_missing: 503,
+  chain_not_configured: 503,
+  chain_id_missing: 503,
+  chain_not_enabled: 409,
+  pay_chain_unknown: 503,
+    payouts_disabled: 503,
+  payouts_stopped: 409,
+  deposits_disabled: 503,
+  purchases_disabled: 503,
+  sweep_disabled: 503,
+  signer_not_configured: 503,
+  signer_unavailable: 502,
+  signer_unreachable: 502,
+  tx_hash_mismatch: 502,
+  chain_error: 502,
+  no_candidates: 400,
+  address_not_ours: 409,
+  sweep_in_progress: 409,
+  bad_contract: 400,
+  bad_destination_chain: 422,
+  payout_queue_empty: 409,
+  address_chain_mismatch: 409,
+  above_maximum: 422,
+  bad_address: 400,
+  bad_chain: 400,
+  bad_id: 400,
+  unknown_product: 404,
+  not_reserved: 409,
+  // `not_found` в админке — «записи нет» (заявка, строка сбора), а не «страницы нет».
+  not_found: 404,
   // Общие коды: их бросают и игровые модули, и админка. Без статуса такой отказ
   // при «не ApiError» пути превращался бы в 500 internal.
   bad_request: 400,

@@ -3,9 +3,11 @@ import { cleanupAuthLimits } from './auth/rateLimit';
 import { ensureArchiveSchema } from './db/bootstrap';
 import { payFlags } from './pay/flags';
 import { chainSpec, evmChainSpecs } from './pay/chain';
-import { applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
+import { APPLY_PER_PASS, applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
 import { createEvmRpc } from './pay/evm/rpc';
 import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
+import { applyEvmSweepConfirmations, evmSweepSignerClient, runEvmSweep, SWEEP_CONFIRM } from './pay/evm/sweeps';
+import { formatPayoutQueueReport, maxGasPriceWei, runEvmPayoutQueue } from './pay/evm/payoutSend';
 import { applyDeposits, scanAll, trongridFetcher } from './pay/monitor';
 import { tronApiBase } from './pay/tron/contracts';
 import { ensurePaySchema } from './pay/schema';
@@ -15,6 +17,7 @@ import { usdtContracts } from './pay/tron/contracts';
 import { cleanupSessions } from './auth/sessions';
 import type { Env } from './env';
 import { floodCheck } from './http/floodGuard';
+import { PING_BUDGET_MS, pingShifts, runPings, worldsForShift } from './ops/pings';
 import { route } from './http/router';
 import { staticResponse } from './http/static';
 import { withBudget } from './ops/guard';
@@ -65,13 +68,21 @@ export default {
   },
   // Часовой cron — страховка, если будильник мира не сработал. Сверка и рейсы живут в alarm мира.
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const startedAt = Date.now();
     const ids = await worldIds(env);
-    for (const id of ids) {
-      try {
-        await env.WORLD.get(env.WORLD.idFromName(id)).poke();
-      } catch (e) {
-        console.error('poke failed', id, e);
-      }
+    // Обход по сменам и с дедлайном: раньше каждый мир будили подряд и без
+    // ожидания — на полной деревне это значило либо съесть весь лимит запросов
+    // Durable Objects (и оставить игроков без действий), либо увязнуть в одном
+    // зависшем изоляте так, что до денег и архива cron уже не дошёл бы.
+    const shifts = pingShifts(env.WORLD_PING_SHIFTS);
+    const due = worldsForShift(ids, shifts, new Date(startedAt).getUTCHours());
+    const pings = await runPings(
+      due,
+      (id) => env.WORLD.get(env.WORLD.idFromName(id)).poke(),
+      { deadlineAt: startedAt + PING_BUDGET_MS },
+    );
+    if (pings.failed || pings.skipped) {
+      console.log('world pings', { shifts, worlds: ids.length, due: due.length, ...pings });
     }
     // Архив: снимки миров в R2 (если бакет подключён) и историю сезонов в D1.
     // Таблицы создаём сами: деплой идёт из браузера, `wrangler d1 migrations`
@@ -128,7 +139,7 @@ export default {
               confirmations: rail.confirmations,
               addresses,
             }, Date.now());
-            const applied = await applyEvmDeposits(env.DB, rail.contract, Date.now(), 100, rail.chain);
+            const applied = await applyEvmDeposits(env.DB, rail.contract, Date.now(), APPLY_PER_PASS, rail.chain);
             if (scanned.stored || scanned.error || applied.credited || applied.orphan) {
               console.log('pay monitor evm', { chain: rail.chain }, scanned, applied);
             }
@@ -167,6 +178,69 @@ export default {
           if (res.checked) console.log('pay payouts confirm', { chain: rail.chain, ...res });
         } catch (e) {
           console.error('pay payouts confirm failed', rail.chain, e);
+        }
+      }
+    }
+
+    // Автомат выплат: отправить очередь `reserved`, а не ждать руки оператора.
+    // Включается ДВУМЯ флагами: `PAYOUTS_ENABLED` (выплаты разрешены) и
+    // `PAY_AUTORUN` (разрешено уходить самим). Без второго cron видит очередь и
+    // молчит — «включил выплаты, и деньги пошли без человека» не должно
+    // следовать из одной строчки в конфиге.
+    if (pay.payouts && pay.autorun) {
+      try {
+        const report = await runEvmPayoutQueue(env, { flags: pay });
+        if (report.attempted || report.stopped) console.log('pay payouts autorun', report, formatPayoutQueueReport(report));
+      } catch (e) {
+        console.error('pay payouts autorun failed', e);
+      }
+    }
+
+    // Сбор с депозитных адресов: cron доводит до конца то, что уже отправлено.
+    // План и саму отправку мы намеренно оставили руками (`/admin/pay/sweep/run`):
+    // подписывать чужим ключом должен человек. А вот «ушла ли транзакция» —
+    // рутина, и без неё строка `pay_sweeps` вечно висела бы в `broadcasting`, а
+    // следующий план показывал бы те же деньги несобранными.
+    if (pay.sweep) {
+      for (const rail of evmChainSpecs(env, pay)) {
+        if (!rail.contract || !rail.apiBase) continue;
+        try {
+          const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
+          const res = await applyEvmSweepConfirmations(env.DB, rpc, rail.confirmations, Date.now(), rail.chain);
+          if (res.checked) console.log('pay sweeps confirm', { chain: rail.chain, ...res });
+        } catch (e) {
+          console.error('pay sweeps confirm failed', rail.chain, e);
+        }
+      }
+      // Раз в сутки (ночной cron) — и сам сбор, если включён `PAY_AUTORUN`.
+      // Ключ идемпотентности привязан к UTC-дню, поэтому повторный проход в тот
+      // же день ничего не увели дважды; адрес без нативки на газ пропускается и
+      // попадает в отчёт (`no_gas`), а не валит весь обход.
+      const destination = String(env.PAY_HOT_ADDRESS ?? '').trim();
+      if (pay.autorun && controller.cron === '0 3 * * *' && destination) {
+        for (const rail of evmChainSpecs(env, pay)) {
+          if (!rail.contract || !rail.apiBase || !rail.chainId) continue;
+          try {
+            const result = await runEvmSweep({
+              db: env.DB,
+              rpc: createEvmRpc({ url: rail.apiBase, fetchImpl: fetch }),
+              signer: evmSweepSignerClient(env),
+              chain: rail.chain,
+              chainId: rail.chainId,
+              contract: rail.contract,
+              network: pay.network,
+              destination,
+              actor: 'cron',
+              idemKey: `auto:${new Date(Date.now()).toISOString().slice(0, 10)}`,
+              dryRun: false,
+              confirm: SWEEP_CONFIRM,
+              maxGasPriceWei: maxGasPriceWei(rail.chain, env.PAY_MAX_GAS_PRICE_WEI),
+              now: Date.now(),
+            });
+            console.log('pay sweep autorun', { chain: rail.chain, total: result.total, rows: result.rows.length, skipped: result.skipped.length });
+          } catch (e) {
+            console.error('pay sweep autorun failed', rail.chain, e);
+          }
         }
       }
     }

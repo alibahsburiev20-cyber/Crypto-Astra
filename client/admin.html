@@ -94,14 +94,22 @@
 
     <section class="block" id="pay-block" hidden>
       <h2>Деньги</h2>
-      <p class="muted">Сверка журнала платежей, очередь выплат и стоп-флаг. Выплаты выключены флагом; кнопки ниже не включают их.</p>
+      <p class="muted">Сверка журнала платежей, очередь выплат и стоп-флаг. Выплаты выключены флагом; кнопки ниже не
+        включают их. «→ в сеть» отправляет одну заявку, «Что уйдёт из очереди» — список на весь проход (не больше
+        5 за раз, по 20 в сутки автоматом при <code>PAY_AUTORUN=on</code>). Отказ «кошелёк пуст» ничего не ломает:
+        заявка остаётся зарезервированной, деньги игрока уже списаны и ждут пополнения кошелька.</p>
       <div id="pay-totals" class="admin-totals"></div>
       <p id="pay-verify"></p>
       <p id="pay-chain" class="muted"></p>
       <div class="admin-actions">
         <button type="button" id="pay-stop"><img src="/icons/ui/freeze.png" alt="" width="18" height="18"> Стоп выплат</button>
         <button type="button" id="pay-resume" class="ghost"><img src="/icons/ui/play.png" alt="" width="18" height="18"> Снять стоп</button>
+        <button type="button" id="pay-queue-preview" class="ghost">Что уйдёт из очереди</button>
+        <button type="button" id="pay-queue-send" hidden>Отправить очередь</button>
       </div>
+      <label id="pay-queue-confirm-wrap" hidden>Подтвердите отправку очереди (уходят подписанные транзакции): впишите
+        <input id="pay-queue-confirm" size="10" autocomplete="off" placeholder="PAY"></label>
+      <p id="pay-sendqueue-preview" class="muted"></p>
       <p id="pay-status" class="muted"></p>
       <table class="arena-table" id="pay-queue"></table>
     </section>
@@ -116,6 +124,57 @@
       <button type="button" id="grant"><img src="/icons/ui/grant.png" alt="" width="18" height="18"> Начислить</button>
       <p id="grant-help" class="muted"></p>
       <p id="grant-status" class="muted"></p>
+    </section>
+    <section class="block" id="usdt-block" hidden>
+      <h2>USDT: начислить или списать</h2>
+      <p class="muted">Денежный журнал (<code>pay_ledger</code>) закрыт для правки триггерами, поэтому
+        «списать» — это не вычеркнутая строка, а отдельная проводка <code>adjust</code> с обратным
+        знаком: её видят игрок, сверка и экспорт данных. Сначала «Показать итог» — он ничего не
+        меняет; запись создаётся только кнопкой «Применить» со словом <code>ADJUST</code>. В минус
+        баланс не уходит, и нельзя съесть деньги, уже обещанные незакрытой заявкой на вывод.
+        Enter в полях — показать итог, Enter в поле подтверждения — применить.</p>
+      <div class="admin-form">
+        <label>Игрок <input id="adj-player" size="34" autocomplete="off" placeholder="id, начало id или email"></label>
+        <label>USDT <input id="adj-amount" type="number" step="0.000001" value="-5"></label>
+        <button type="button" id="adj-flip" class="ghost">Списать / начислить</button>
+        <button type="button" id="adj-load" class="ghost">Баланс и заявка</button>
+      </div>
+      <label>Причина <input id="adj-reason" size="44" autocomplete="off" placeholder="компенсация за сбой / отмена покупки"></label>
+      <p id="adj-balance" class="muted"></p>
+      <div id="adj-preview" class="admin-totals" hidden></div>
+      <label id="adj-confirm-wrap" hidden>Подтвердите запись (она видна игроку): впишите
+        <input id="adj-confirm" size="10" autocomplete="off"></label>
+      <div class="admin-actions">
+        <button type="button" id="adj-preview-btn"><img src="/icons/ui/admin.png" alt="" width="18" height="18"> Показать итог</button>
+        <button type="button" id="adj-apply">Применить</button>
+      </div>
+      <p id="adj-status" class="muted"></p>
+    </section>
+    <section class="block" id="sweep-block" hidden>
+      <h2>Сбор USDT с адресов приёма</h2>
+      <p class="muted">Каждый игрок получает свой адрес, и USDT не должен лежать на нём: сбор делает
+        с адреса <code>transfer</code> на горячий кошелёк. Ключ подписывает депозитный адрес в Signer —
+        приватных ключей в Worker нет и не будет. «Показать, что соберём» ничего не подписывает и не
+        пишет; «Собрать» требует <code>PAYMENTS_ENABLED=on</code>, <code>SWEEP_ENABLED=on</code>, слово
+        <code>SWEEP</code> и ключ операции — повтор с тем же ключом не удваивает перевод. За одно
+        нажатие не больше 20 адресов, меньше 10 USDT не собираем (комиссия съела бы перевод), а адресу
+        без нативки ставим <code>no_gas</code> и не трогаем. Enter — только просмотр.</p>
+      <div class="admin-form">
+        <label>Сеть <select id="sweep-chain"><option value="bsc">BNB Chain</option><option value="polygon">Polygon</option></select></label>
+        <label>Один адрес <input id="sweep-address" size="44" autocomplete="off" placeholder="0x… — пусто: все подходящие"></label>
+        <button type="button" id="sweep-load" class="ghost">Обновить список сборов</button>
+      </div>
+      <p id="sweep-flags" class="muted"></p>
+      <div id="sweep-preview" class="admin-totals" hidden></div>
+      <p id="sweep-plan" class="muted"></p>
+      <label id="sweep-confirm-wrap" hidden>Подтвердите сбор (уходят транзакции в сеть): впишите
+        <input id="sweep-confirm" size="10" autocomplete="off"></label>
+      <div class="admin-actions">
+        <button type="button" id="sweep-plan-btn"><img src="/icons/ui/admin.png" alt="" width="18" height="18"> Показать, что соберём</button>
+        <button type="button" id="sweep-run">Собрать</button>
+      </div>
+      <p id="sweep-status" class="muted"></p>
+      <table class="arena-table" id="sweep-log"></table>
     </section>
     <section class="block" id="staff-block" hidden>
       <h2>Доступы</h2>
