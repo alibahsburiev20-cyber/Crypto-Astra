@@ -76,9 +76,12 @@ PAY_EVM_CONFIRMATIONS_BNB = ""
 PAY_EVM_CONTRACT_POL = ""
 PAY_EVM_RPC_POL = ""
 PAY_EVM_CONFIRMATIONS_POL = ""
-# Потолок ставки газа на выплату, wei. Пусто = 20 gwei. Выше — отказ, а не «дорого, но ладно».
-# Внимание: для Polygon mainnet 20 gwei мало (сеть стоит 30–100 gwei) — при
-# включении Polygon поднимать надо и PAY_MAX_GAS_PRICE_WEI, и SIGNER_EVM_MAX_GAS_WEI.
+# Потолок ставки газа на выплату, wei. Выше — отказ, а не «дорого, но ладно».
+# Пусто = по умолчанию на цепь: 20 gwei для BNB и 300 gwei для Polygon (сеть
+# стоит 30–100 gwei, и с общим лимитом в 20 polygon-выплаты падали бы
+# `gas_price_too_high`). Это ЕДИНСТВЕННАЯ переменная на обе сети: если задашь
+# её ради Polygon, столько же разрешишь и BNB. Потолок Signer'а
+# (SIGNER_EVM_MAX_GAS_WEI_BNB / _POL) держат НЕ НИЖЕ этого значения.
 PAY_MAX_GAS_PRICE_WEI = ""
 
 # Клиент отдаётся тем же Worker (бесплатно). Один адрес для сайта и API: не нужны CORS, кука refresh работает.
