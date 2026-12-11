@@ -6,8 +6,10 @@ import { chainSpec, evmChainSpecs } from './pay/chain';
 import { APPLY_PER_PASS, applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
 import { createEvmRpc } from './pay/evm/rpc';
 import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
-import { applyEvmSweepConfirmations, evmSweepSignerClient, runEvmSweep, SWEEP_CONFIRM } from './pay/evm/sweeps';
-import { formatPayoutQueueReport, maxGasPriceWei, runEvmPayoutQueue } from './pay/evm/payoutSend';
+import {
+  applyEvmSweepConfirmations, evmSweepSignerClient, resumeEvmSweepIntents, runEvmSweep, SWEEP_CONFIRM,
+} from './pay/evm/sweeps';
+import { formatPayoutQueueReport, maxGasPriceWei, resumeEvmPayoutIntents, runEvmPayoutQueue } from './pay/evm/payoutSend';
 import { applyDeposits, scanAll, trongridFetcher } from './pay/monitor';
 import { tronApiBase } from './pay/tron/contracts';
 import { ensurePaySchema } from './pay/schema';
@@ -163,22 +165,22 @@ export default {
       }
     }
 
-    // Подтверждение выплат по квитанции сети. Без этого шага заявка висела бы в
-    // `sent` до ручного нажатия «подтвердить»: деньги ушли, а баланс игрока
-    // «в обработке» неделями. Работает только там, где рельс дописан.
-    if (pay.payouts) {
-      // По каждой EVM-сети, а не «по активной»: заявка живёт в `pay_withdrawals`
-      // со своей колонкой `chain`, и проверять polygon-перевод через BNB-RPC —
-      // значит «заявка висит в sent, пока кто-то не нажмёт кнопку руками».
-      for (const rail of evmChainSpecs(env, pay)) {
-        if (!rail.ready.payouts || !rail.contract) continue;
-        try {
-          const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
-          const res = await applyEvmPayoutConfirmations(env.DB, rpc, rail.confirmations, Date.now(), rail.chain);
-          if (res.checked) console.log('pay payouts confirm', { chain: rail.chain, ...res });
-        } catch (e) {
-          console.error('pay payouts confirm failed', rail.chain, e);
-        }
+    // Подтверждение и восстановление уже начатых EVM-выплат идёт даже при
+    // PAYOUTS_ENABLED=off: стоп закрывает НОВЫЕ отправки, но не отменяет
+    // транзакцию, которая уже могла попасть в мемпул. Recovery повторяет только
+    // raw bytes, сохранённые до первого RPC-вызова; новой выплаты не создаёт.
+    // По каждой сети отдельно: Polygon через BNB-RPC означал бы вечный pending.
+    for (const rail of evmChainSpecs(env, pay)) {
+      if (!rail.ready.payouts || !rail.contract || !rail.apiBase) continue;
+      try {
+        const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
+        const now = Date.now();
+        const res = await applyEvmPayoutConfirmations(env.DB, rpc, rail.confirmations, now, rail.chain);
+        if (res.checked) console.log('pay payouts confirm', { chain: rail.chain, ...res });
+        const resumed = await resumeEvmPayoutIntents(env.DB, rpc, rail.chain, now);
+        if (resumed.checked || resumed.expired) console.log('pay payouts recovery', { chain: rail.chain, ...resumed });
+      } catch (e) {
+        console.error('pay payouts confirm failed', rail.chain, e);
       }
     }
 
@@ -196,22 +198,25 @@ export default {
       }
     }
 
-    // Сбор с депозитных адресов: cron доводит до конца то, что уже отправлено.
-    // План и саму отправку мы намеренно оставили руками (`/admin/pay/sweep/run`):
-    // подписывать чужим ключом должен человек. А вот «ушла ли транзакция» —
-    // рутина, и без неё строка `pay_sweeps` вечно висела бы в `broadcasting`, а
-    // следующий план показывал бы те же деньги несобранными.
-    if (pay.sweep) {
-      for (const rail of evmChainSpecs(env, pay)) {
-        if (!rail.contract || !rail.apiBase) continue;
-        try {
-          const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
-          const res = await applyEvmSweepConfirmations(env.DB, rpc, rail.confirmations, Date.now(), rail.chain);
-          if (res.checked) console.log('pay sweeps confirm', { chain: rail.chain, ...res });
-        } catch (e) {
-          console.error('pay sweeps confirm failed', rail.chain, e);
-        }
+    // Подтверждение и восстановление EVM-сборов тоже продолжается при
+    // SWEEP_ENABLED=off: стоп запрещает новые сборы, но уже подписанный raw tx
+    // мог попасть в мемпул. Recovery повторяет только те же сохранённые bytes.
+    // Сам запуск нового сбора ниже остаётся закрыт флагами.
+    for (const rail of evmChainSpecs(env, pay)) {
+      if (!rail.contract || !rail.apiBase) continue;
+      try {
+        const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
+        const now = Date.now();
+        const res = await applyEvmSweepConfirmations(env.DB, rpc, rail.confirmations, now, rail.chain);
+        if (res.checked) console.log('pay sweeps confirm', { chain: rail.chain, ...res });
+        const resumed = await resumeEvmSweepIntents(env.DB, rpc, rail.chain, now);
+        if (resumed.checked || resumed.expired) console.log('pay sweeps recovery', { chain: rail.chain, ...resumed });
+      } catch (e) {
+        console.error('pay sweeps confirm failed', rail.chain, e);
       }
+    }
+
+    if (pay.sweep) {
       // Раз в сутки (ночной cron) — и сам сбор, если включён `PAY_AUTORUN`.
       // Ключ идемпотентности привязан к UTC-дню, поэтому повторный проход в тот
       // же день ничего не увели дважды; адрес без нативки на газ пропускается и

@@ -9,11 +9,12 @@ import { describe, expect, it } from 'vitest';
 import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import {
-  SWEEP_CONFIRM, SWEEP_IDEM_PREFIX, SweepError, applyEvmSweepConfirmations,
+  SWEEP_CONFIRM, SWEEP_IDEM_PREFIX, SweepError, applyEvmSweepConfirmations, resumeEvmSweepIntents,
   listSweeps, runEvmSweep, sweepCandidates, sweepGasCostWei,
 } from '../../src/pay/evm/sweeps';
 // Порог «сколько имеет смысл собирать» живёт рядом со шкалой баланса.
 import { SWEEP_MIN_MICRO } from '../../src/pay/evm/balances';
+import { nonceKey, NONCE_SCOPE } from '../../src/pay/evm/payouts';
 import { deriveEvmKey } from '../../src/pay/evm/derivation';
 import { evmAddressFromPrivateKey } from '../../src/pay/evm/address';
 import { decodeSignedTx, signingHash, signingPayload } from '../../src/pay/evm/tx';
@@ -327,6 +328,42 @@ describe('настоящий сбор', () => {
     expect(row.error).toContain('signer_sweep_disabled');
   });
 
+  it('просроченный signing без raw tx помечается failed и освобождает nonce для нового сбора', async () => {
+    const { wallet: w, state } = await readyWallet(1);
+    const db = await dbWith([w]);
+    const id = 'sw_stale';
+    const claimId = 'old-sweep-claim';
+    const nonce = 5;
+    const key = nonceKey(CHAIN_ID, w.address, nonce);
+    await db.prepare(
+      `INSERT INTO pay_sweeps (id, chain, address, user_id, derivation_index, contract, destination,
+         amount_micro, gas_limit, max_fee_wei, nonce, status, idem_key, created_at)
+       VALUES (?, 'bsc', ?, 'u1', 1, ?, ?, 40000000, 80000, ?, ?, 'queued', 'legacy-stale-key', ?)`,
+    ).bind(id, w.address, USDT, HOT, FEE.toString(), nonce, T0).run();
+    await db.prepare(
+      `INSERT INTO pay_evm_sweep_intents
+         (sweep_id, chain, address, claim_id, nonce, nonce_key, status, created_at, updated_at)
+       VALUES (?, 'bsc', ?, ?, ?, ?, 'signing', ?, ?)`,
+    ).bind(id, w.address, claimId, nonce, key, T0, T0).run();
+    await db.prepare(
+      `INSERT INTO pay_operations (scope, idem_key, request_hash, created_at)
+       VALUES (?, ?, ?, ?)`,
+    ).bind(NONCE_SCOPE, key, `sweep:${id}:${claimId}`, T0).run();
+
+    const recovered = await resumeEvmSweepIntents(db, node(state).rpc, 'bsc', T0 + 5 * 60_000 + 1);
+    expect(recovered.expired).toBe(1);
+    expect((await db.prepare('SELECT status, error FROM pay_sweeps WHERE id = ?').bind(id)
+      .first<{ status: string; error: string }>())).toEqual({ status: 'failed', error: 'interrupted_before_broadcast' });
+    expect(await db.prepare('SELECT sweep_id FROM pay_evm_sweep_intents WHERE sweep_id = ?').bind(id).first()).toBeNull();
+    expect(await db.prepare('SELECT idem_key FROM pay_operations WHERE scope = ? AND idem_key = ?')
+      .bind(NONCE_SCOPE, key).first()).toBeNull();
+
+    const n = node(state);
+    const retried = await runEvmSweep({ db, rpc: n.rpc, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-after-expiry' } as RunSweepInput);
+    expect(retried.rows[0].status).toBe('broadcasting');
+    expect(n.sent).toHaveLength(1);
+  });
+
   it('Signer назвал чужой адрес — не отправляем ничего', async () => {
     const { wallet: w, state } = await readyWallet(1);
     const db = await dbWith([w]);
@@ -338,18 +375,37 @@ describe('настоящий сбор', () => {
     expect(n.sent.length).toBe(0);
   });
 
-  it('нода назвала чужой хеш — строка не «confirmed» по подставному txid', async () => {
+  it('чужой хеш-ответ RPC не теряет intent и nonce: cron повторяет те же байты', async () => {
     const { wallet: w, state } = await readyWallet(1);
     const db = await dbWith([w]);
     const honest = node(state);
+    const attempted: string[] = [];
     const lying = {
       ...honest.rpc,
-      sendRawTransaction: async () => `0x${'f'.repeat(64)}`,
+      sendRawTransaction: async (rawTx: string) => {
+        attempted.push(rawTx);
+        return `0x${'f'.repeat(64)}`;
+      },
     } as EvmRpc;
     const result = await runEvmSweep({
       db, rpc: lying, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-run-7',
     } as RunSweepInput);
-    expect(result.rows[0].error).toBe('tx_hash_mismatch');
+    expect(result.rows[0]).toMatchObject({ status: 'broadcasting', error: 'broadcast_pending:tx_hash_mismatch' });
+    const id = result.rows[0].id;
+    const intent = await db.prepare('SELECT status, txid, raw_tx FROM pay_evm_sweep_intents WHERE sweep_id = ?')
+      .bind(id).first<{ status: string; txid: string; raw_tx: string }>();
+    expect(intent?.status).toBe('prepared');
+    expect(intent?.txid).toMatch(/^[0-9a-f]{64}$/);
+    expect(intent?.raw_tx).toMatch(/^0x/);
+    expect((await db.prepare('SELECT status, txid FROM pay_sweeps WHERE id = ?').bind(id)
+      .first<{ status: string; txid: string }>())).toMatchObject({ status: 'broadcasting', txid: intent?.txid });
+
+    const recovered = await resumeEvmSweepIntents(db, honest.rpc, 'bsc', T0 + 61_000);
+    expect(recovered).toMatchObject({ checked: 1, rebroadcast: 1, pending: 0 });
+    expect(honest.sent).toHaveLength(1);
+    expect(honest.sent[0]).toBe(attempted[0]);
+    expect((await db.prepare('SELECT status FROM pay_evm_sweep_intents WHERE sweep_id = ?')
+      .bind(id).first<{ status: string }>())?.status).toBe('broadcast');
   });
 
   it('намерение неизменяемо: сумму и получателя задним числом не правят', async () => {
@@ -396,12 +452,46 @@ describe('подтверждения сети', () => {
       .toMatchObject({ confirmed: 0, pending: 1 });
   });
 
-  it('реверт — failed с причиной; после этого адрес снова можно собрать', async () => {
+  it('если shallow success откатилась до финальной глубины, cron повторяет те же байты', async () => {
     const { wallet: w, state } = await readyWallet(1);
     const db = await dbWith([w]);
-    await runEvmSweep({ db, rpc: node(state).rpc, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-revert-1' } as RunSweepInput);
-    const n = node({ ...state, receipt: { status: false, blockNumber: 999 }, head: 1001 });
-    expect(await applyEvmSweepConfirmations(db, n.rpc, 3, T0 + 1000, 'bsc')).toMatchObject({ reverted: 1, confirmed: 0 });
+    const original = node(state);
+    await runEvmSweep({ db, rpc: original.rpc, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-reorg-1' } as RunSweepInput);
+    const originalTx = original.sent[0];
+
+    const shallow = node({ ...state, receipt: { status: true, blockNumber: 1000 }, head: 1001 });
+    expect(await applyEvmSweepConfirmations(db, shallow.rpc, 3, T0 + 1000, 'bsc'))
+      .toMatchObject({ confirmed: 0, pending: 1 });
+    expect((await listSweeps(db))[0].status).toBe('sent');
+
+    // Receipt исчезла из-за reorg: recovery вправе только повторить сохранённый
+    // raw tx, с тем же nonce/txid, и не должна породить новую sweep-попытку.
+    const reorg = node(state);
+    const recovered = await resumeEvmSweepIntents(db, reorg.rpc, 'bsc', T0 + 61_000);
+    expect(recovered).toMatchObject({ checked: 1, rebroadcast: 1, pending: 0 });
+    expect(reorg.sent).toEqual([originalTx]);
+    expect((await listSweeps(db))[0].status).toBe('sent');
+  });
+
+  it('shallow revert ждёт глубину; только финальный revert закрывает сбор', async () => {
+    const { wallet: w, state } = await readyWallet(1);
+    const db = await dbWith([w]);
+    const first = node(state);
+    await runEvmSweep({ db, rpc: first.rpc, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-revert-1' } as RunSweepInput);
+    const shallow = node({ ...state, receipt: { status: false, blockNumber: 1000 }, head: 1001 });
+    expect(await applyEvmSweepConfirmations(db, shallow.rpc, 3, T0 + 1000, 'bsc'))
+      .toMatchObject({ reverted: 0, confirmed: 0, pending: 1 });
+    expect((await listSweeps(db))[0].status).toBe('broadcasting');
+    expect(await db.prepare('SELECT sweep_id FROM pay_evm_sweep_intents').first()).not.toBeNull();
+
+    // Включённая, но мелкая квитанция не вызывает ещё один RPC broadcast.
+    const held = await resumeEvmSweepIntents(db, shallow.rpc, 'bsc', T0 + 61_000);
+    expect(held).toMatchObject({ checked: 1, rebroadcast: 0, pending: 1 });
+    expect(shallow.sent).toHaveLength(0);
+
+    const final = node({ ...state, receipt: { status: false, blockNumber: 999 }, head: 1001 });
+    expect(await applyEvmSweepConfirmations(db, final.rpc, 3, T0 + 62_000, 'bsc'))
+      .toMatchObject({ reverted: 1, confirmed: 0 });
     expect((await listSweeps(db))[0]).toMatchObject({ status: 'failed', error: 'reverted' });
 
     const again = await runEvmSweep({ db, rpc: node(state).rpc, signer: signer(), ...base, dryRun: false, idemKey: 'sweep-revert-2' } as RunSweepInput);

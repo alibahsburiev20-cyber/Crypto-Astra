@@ -6,12 +6,13 @@
 // строиться на ноде другой цепи, чем та, что выбрал оператор.
 import { beforeEach, describe, expect, it } from 'vitest';
 import { adminTestDb } from '../helpers/adminDb';
-import { adminPaySendQueue, adminPaySweepPlan } from '../../src/routes/pay';
+import { adminPaySend, adminPaySendQueue, adminPaySweepPlan, adminPayWithdrawal } from '../../src/routes/pay';
 import { errorResponse } from '../../src/http/response';
 import { createAdminInvite } from '../../src/admin/accounts';
 import { resetAdminSchemaForTests } from '../../src/admin/schema';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import { PAYOUT_RUN_LIMIT } from '../../src/pay/evm/payoutSend';
+import { setPayoutsStop } from '../../src/pay/reconcile';
 import type { Env } from '../../src/env';
 
 const ADMIN_TOKEN = 'test-admin-token-for-unit-32ch';
@@ -49,6 +50,14 @@ const post = (env: Env, body: Record<string, unknown>, headers: Record<string, s
   call(adminPaySendQueue, req('/admin/pay/send/queue', {
     method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   }), env);
+const sendOne = (env: Env, body: Record<string, unknown> = { id: 'wd_missing' }) =>
+  call(adminPaySend, req('/admin/pay/send', {
+    method: 'POST', headers: { ...ownerHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), env);
+const withdrawalAction = (env: Env, body: Record<string, unknown>) =>
+  call(adminPayWithdrawal, req('/admin/pay/withdrawal', {
+    method: 'POST', headers: { ...ownerHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  }), env);
 
 beforeEach(() => { resetAdminSchemaForTests(); resetPaySchemaForTests(); });
 
@@ -69,6 +78,57 @@ describe('доступ к очереди выплат', () => {
     const res = await post(build({ payouts: false }).env, { dryRun: true });
     expect(res.status).toBe(503);
     expect((await res.json() as { error: string }).error).toBe('payouts_disabled');
+  });
+
+  it('одиночная ручная отправка подчиняется общему и payout-флагам', async () => {
+    const { env, db } = build({ payments: false });
+    await ensurePaySchema(db);
+    const overallOff = await sendOne(env);
+    expect(overallOff.status).toBe(503);
+    expect((await overallOff.json() as { error: string }).error).toBe('payments_disabled');
+
+    const second = build({ payouts: false });
+    resetPaySchemaForTests();
+    await ensurePaySchema(second.db);
+    // Оба отказа возвращаются до чтения заявки/обращения к RPC.
+    const payoutsOff = await sendOne(second.env);
+    expect(payoutsOff.status).toBe(503);
+    expect((await payoutsOff.json() as { error: string }).error).toBe('payouts_disabled');
+  });
+
+  it('стоп-флаг блокирует ручную выплату и просмотр очереди', async () => {
+    const { env, db } = build();
+    await ensurePaySchema(db);
+    await setPayoutsStop(db, true, 'unit test', T0);
+
+    const one = await sendOne(env);
+    expect(one.status).toBe(409);
+    expect((await one.json() as { error: string }).error).toBe('payouts_stopped');
+
+    const preview = await post(env, { dryRun: true });
+    expect(preview.status).toBe(200);
+    expect((await preview.json() as { queue: unknown[] }).queue).toEqual([]);
+    const queue = await post(env, { dryRun: false, confirm: 'PAY' });
+    expect(queue.status).toBe(409);
+    expect((await queue.json() as { error: string }).error).toBe('payouts_stopped');
+  });
+
+  it('ручной fail после txid остаётся pending и не возвращает резерв', async () => {
+    const { env, db } = build();
+    await ensurePaySchema(db);
+    const id = 'wd_pending_broadcast';
+    await db.prepare(
+      `INSERT INTO pay_withdrawals
+         (id, user_id, address, chain, amount_micro, fee_micro, status, idem_key, created_at, txid)
+       VALUES (?, 'player-1', ?, 'bsc', 1000000, 0, 'broadcasting', ?, ?, ?)`,
+    ).bind(id, HOT, `wd-${id}`, T0, 'ab'.repeat(32)).run();
+
+    const res = await withdrawalAction(env, { id, action: 'fail', reason: 'RPC timeout' });
+    expect(res.status).toBe(503);
+    expect((await res.json() as { error: string }).error).toBe('broadcast_pending');
+    expect((await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?').bind(id)
+      .first<{ status: string; txid: string }>())).toEqual({ status: 'broadcasting', txid: 'ab'.repeat(32) });
+    expect(await db.prepare('SELECT COUNT(*) AS c FROM pay_ledger').first<number>('c')).toBe(0);
   });
 
   it('просмотр пустой очереди — 200 со списком и словом подтверждения', async () => {

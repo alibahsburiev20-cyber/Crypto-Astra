@@ -427,6 +427,7 @@ export async function payWithdraw(request: Request, env: Env, auth: AuthContext)
 function payoutStatus(code: string): number {
   if (code === 'bad_address' || code === 'bad_amount' || code === 'bad_idem_key') return 400;
   if (code === 'insufficient_funds') return 402;
+  if (code === 'broadcast_pending') return 503;
   if (code === 'daily_limit' || code === 'status_changed') return 409;
   if (code === 'below_minimum' || code === 'above_maximum') return 422;
   return 400;
@@ -544,6 +545,10 @@ export async function adminPaySend(request: Request, env: Env): Promise<Response
   // но одобрять, отправлять и снимать стоп может только владелец.
   requireOwner(await requireAdmin(request, env));
   if (!(await ensurePaySchema(env.DB))) throw new ApiError(503, 'pay_unavailable');
+  const flags = payFlags(env);
+  if (!flags.payments) throw new ApiError(503, 'payments_disabled');
+  if (!flags.payouts) throw new ApiError(503, 'payouts_disabled');
+  if (await isPayoutsStopped(env.DB)) throw new ApiError(409, 'payouts_stopped');
 
   const body = await readJsonObject(request);
   const id = String(body.id ?? '');
@@ -558,7 +563,6 @@ export async function adminPaySend(request: Request, env: Env): Promise<Response
   if (!row) throw new ApiError(404, 'not_found');
   if (row.status !== 'reserved') throw new ApiError(409, 'not_reserved');
 
-  const flags = payFlags(env);
   // Сеть берём из строки заявки, а не из `PAY_CHAIN`: активная цепь может
   // смениться между «игрок подал заявку» и «админ нажал отправить», а деньги
   // обязаны уйти туда, куда их просили. Для старых строк без колонки — активная.
@@ -696,12 +700,13 @@ export async function adminPaySendQueue(request: Request, env: Env): Promise<Res
     }, 200, { 'Cache-Control': 'no-store' });
   }
   if (String(body.confirm ?? '') !== PAYOUT_QUEUE_CONFIRM) throw new ApiError(400, 'confirm_required');
+  if (await isPayoutsStopped(env.DB)) throw new ApiError(409, 'payouts_stopped');
   // Пустой прогон — отказ, а не `ok: true` с нулями: «нажал „отправить очередь“,
   // сервер сказал ok, а игрок всё ещё без денег» — это тот случай, когда оператор
   // потом ищет проблему не там. Просмотр (`dryRun`) пустую очередь показывает честно.
   if (!queue.length) throw new ApiError(409, 'payout_queue_empty');
 
-  const report = await runEvmPayoutQueue(env, { limit, flags });
+  const report = await runEvmPayoutQueue(env, { limit, flags, manual: true });
   console.log('pay payout queue run', report);
   return json({ ok: true, dryRun: false, ...report, summary: formatPayoutQueueReport(report) },
     200, { 'Cache-Control': 'no-store' });
@@ -880,7 +885,8 @@ export async function adminPaySweepRun(request: Request, env: Env): Promise<Resp
     }, result.dryRun ? 200 : 201, { 'Cache-Control': 'no-store' });
   } catch (e) {
     if (e instanceof SweepError) {
-      const status = e.code === 'address_not_ours' || e.code === 'sweep_in_progress' ? 409
+      const status = e.code === 'address_not_ours' || e.code === 'sweep_in_progress'
+        || e.code === 'sweep_claim_lost' || e.code === 'sweep_row_changed' || e.code === 'sweep_prepare_conflict' ? 409
         : e.code === 'confirm_required' || e.code === 'bad_idem_key' ? 400
           : e.code === 'chain_error' ? 502
             : 400;

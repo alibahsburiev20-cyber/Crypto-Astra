@@ -220,15 +220,32 @@ describe('исходящие вызовы', () => {
     expect(await client.sendRawTransaction('0x02')).toBe('ab'.repeat(32));
   });
 
-  it('квитанции нет = null, реверт = status:false', async () => {
+  it('квитанции нет = null, только явный status 0 = revert', async () => {
     const pending = rpc(() => ok(null));
     expect(await pending.rpc.transactionReceipt('ab'.repeat(32))).toBeNull();
 
-    const reverted = rpc(() => ok({ status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1' }));
+    const reverted = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
     const rec = await reverted.rpc.transactionReceipt('ab'.repeat(32));
     expect(rec?.status).toBe(false);
     expect(rec?.gasUsed).toBe(21000);
     expect(rec?.transactionHash).toBe('ab'.repeat(32));
+
+    const missingStatus = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(missingStatus.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_status/);
+    const unknownStatus = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, status: '0x2', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(unknownStatus.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_status/);
+    const wrongTxid = rpc(() => ok({
+      transactionHash: `0x${'cd'.repeat(32)}`, status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(wrongTxid.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/receipt_txid_mismatch/);
+    const missingBlock = rpc(() => ok({ transactionHash: `0x${'ab'.repeat(32)}`, status: '0x0' }));
+    await expect(missingBlock.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_block/);
 
     const badHash = rpc(() => ok(null));
     await expect(badHash.rpc.transactionReceipt('нет-такого')).rejects.toThrow(/bad_tx_hash/);

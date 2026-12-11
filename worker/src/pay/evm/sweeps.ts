@@ -25,7 +25,7 @@
 
 import { formatMicroUsdt } from '../tron/amount';
 import { SWEEP_MIN_MICRO, evmAccountBalances, formatBnb } from './balances';
-import { PAYOUT_GAS_LIMIT, BroadcastError, buildPayoutTx, payoutGas } from './broadcast';
+import { PAYOUT_GAS_LIMIT, BroadcastError, broadcastPreparedEvm, buildPayoutTx, payoutGas } from './broadcast';
 import { releaseNonce, reserveNonce } from './payouts';
 import { applySignature, signingHash } from './tx';
 import { bytesToHex, hexToBytes } from '../crypto/hmac';
@@ -55,6 +55,9 @@ export type SweepCode =
   | 'bad_contract'
   | 'no_candidates'
   | 'sweep_in_progress'
+  | 'sweep_claim_lost'
+  | 'sweep_row_changed'
+  | 'sweep_prepare_conflict'
   | 'address_not_ours'
   | 'confirm_required'
   | 'bad_idem_key'
@@ -221,6 +224,43 @@ export interface RunSweepResult {
 }
 
 const ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+const SWEEP_SIGNING_LEASE_MS = 5 * 60_000;
+
+function d1Changes(result: unknown): number {
+  return Number((result as { meta?: { changes?: number } } | null)?.meta?.changes ?? 0);
+}
+
+function newSweepClaimId(id: string, now: number): string {
+  const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  return `${now.toString(36)}-${id.slice(0, 12)}-${random.slice(0, 16)}`;
+}
+
+async function releaseSweepIntent(
+  db: D1Database, sweepId: string, claimId: string, reservation?: { key: string },
+): Promise<void> {
+  const reference = `sweep:${sweepId}:${claimId}`;
+  const row = await db.prepare(
+    `SELECT nonce_key, status FROM pay_evm_sweep_intents
+      WHERE sweep_id = ? AND claim_id = ?`,
+  ).bind(sweepId, claimId).first<{ nonce_key: string | null; status: string }>();
+
+  // Release only after winning the signing-claim CAS. In particular, never
+  // free a nonce after a concurrent request has persisted signed transaction bytes.
+  if (row && row.status !== 'signing') return;
+  if (row) {
+    const deleted = await db.prepare(
+      `DELETE FROM pay_evm_sweep_intents WHERE sweep_id = ? AND claim_id = ? AND status = 'signing'`,
+    ).bind(sweepId, claimId).run();
+    if (d1Changes(deleted) !== 1) return;
+  }
+
+  const keys = new Set([reservation?.key, row?.nonce_key].filter((key): key is string => Boolean(key)));
+  for (const key of keys) await releaseNonce(db, key, reference);
+  await db.prepare('DELETE FROM pay_operations WHERE scope = ? AND request_hash = ?')
+    .bind('evm_nonce', reference).run().catch(() => null);
+}
 
 /**
  * Исполнить сбор. Ошибка по одному адресу не отменяет остальные: сеть может
@@ -299,26 +339,65 @@ export async function runEvmSweep(input: RunSweepInput): Promise<RunSweepResult>
     }
 
     // Адресpart в ключе обязателен при батче: один клик собирает N адресов, и у
-    // каждого обязана быть своя строка журнала — иначе второй адрес батча упёрся
-    // бы в UNIQUE по `idem_key` и «пропал» бы из журнала.
+    // каждого обязана быть своя строка журнала.
     const idemKey = `${SWEEP_IDEM_PREFIX}${rawKey}:${address.slice(2)}`;
     const id = `sw_${shortHash(idemKey)}`;
-    let lockKey = '';
+    const claimId = newSweepClaimId(id, input.now);
+    const nonceReference = `sweep:${id}:${claimId}`;
+    let reservation: { nonce: number; key: string } | null = null;
+    let preparedPersisted = false;
+    let preparedTxid = '';
+
     try {
-      const reserved = await reserveNonce(input.db, input.rpc, input.chainId, address, input.now);
-      lockKey = reserved.key;
-      await input.db.prepare(
-        `INSERT INTO pay_sweeps (id, chain, address, user_id, derivation_index, contract, destination,
-           amount_micro, gas_limit, max_fee_wei, nonce, status, idem_key, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
+      const inserted = await input.db.prepare(
+        `INSERT OR IGNORE INTO pay_sweeps (id, chain, address, user_id, derivation_index, contract, destination,
+           amount_micro, gas_limit, max_fee_wei, status, idem_key, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`,
       ).bind(
         id, input.chain, address, candidate.userId, candidate.derivationIndex, input.contract, destination,
-        candidate.usdtMicro, Number(SWEEP_GAS_LIMIT), gas.maxFeePerGas.toString(), reserved.nonce, idemKey, input.now,
+        candidate.usdtMicro, Number(SWEEP_GAS_LIMIT), gas.maxFeePerGas.toString(), idemKey, input.now,
       ).run();
+      if (d1Changes(inserted) !== 1) {
+        const existing = await input.db.prepare(
+          'SELECT id, status, COALESCE(txid, \'\') AS txid FROM pay_sweeps WHERE idem_key = ?',
+        ).bind(idemKey).first<{ id: string; status: string; txid: string }>();
+        rows.push(out({
+          status: 'skipped', id: String(existing?.id ?? id), txid: String(existing?.txid ?? ''),
+          error: `idem_replay:${String(existing?.status ?? 'unknown')}`,
+        }));
+        continue;
+      }
+
+      const claimed = await input.db.prepare(
+        `INSERT OR IGNORE INTO pay_evm_sweep_intents
+           (sweep_id, chain, address, claim_id, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'signing', ?, ?)`,
+      ).bind(id, input.chain, address, claimId, input.now, input.now).run();
+      if (d1Changes(claimed) !== 1) {
+        const code = 'sweep_in_progress';
+        await input.db.prepare(`UPDATE pay_sweeps SET status = 'failed', error = ?, decided_at = ? WHERE id = ? AND status = 'queued'`)
+          .bind(code, input.now, id).run();
+        await writeSweepAudit(input.db, input.actor, address, candidate.usdtMicro, input.chain, `failed:${code}`, input.now);
+        rows.push(out({ status: 'failed', id, error: code }));
+        continue;
+      }
+
+      // Claim по (сеть, адрес) записан до nonce и подписи: два одновременных
+      // запуска не смогут собрать один депозитный кошелёк двумя переводами.
+      reservation = await reserveNonce(input.db, input.rpc, input.chainId, address, input.now, 3, nonceReference);
+      const nonceSaved = await input.db.prepare(
+        `UPDATE pay_evm_sweep_intents SET nonce = ?, nonce_key = ?, updated_at = ?
+          WHERE sweep_id = ? AND claim_id = ? AND status = 'signing'`,
+      ).bind(reservation.nonce, reservation.key, input.now, id, claimId).run();
+      if (d1Changes(nonceSaved) !== 1) throw new SweepError('sweep_claim_lost');
+      const sweepRow = await input.db.prepare(
+        `UPDATE pay_sweeps SET nonce = ? WHERE id = ? AND status = 'queued'`,
+      ).bind(reservation.nonce, id).run();
+      if (d1Changes(sweepRow) !== 1) throw new SweepError('sweep_row_changed');
 
       const tx = buildPayoutTx({
         chainId: input.chainId,
-        nonce: reserved.nonce,
+        nonce: reservation.nonce,
         contract: input.contract,
         recipient: destination,
         amountMicro: candidate.usdtMicro,
@@ -341,26 +420,62 @@ export async function runEvmSweep(input: RunSweepInput): Promise<RunSweepResult>
         recipient: destination,
         amountMicro: candidate.usdtMicro,
       });
-      // Signer подписывает ключом, выведенным из семени по индексу. Адрес, который
-      // он назвал, обязан совпасть с адресом из базы: расхождение = перепутанный
-      // индекс или чужое семя, и отправлять такое нельзя.
       if (signed.from && signed.from.toLowerCase() !== address) throw new BroadcastError('signer_address_mismatch');
       const raw = applySignature(tx, signed.signature);
-      const txid = await input.rpc.sendRawTransaction(raw);
-      // Хеш подписанной транзакции — то, чем её зовут в сети. Если нода назвала
-      // другой, она приняла не то, что мы собрали, и по этому txid мы будем
-      // «подтверждать» чужую транзакцию.
-      const computed = bytesToHex(keccak256(hexToBytes(raw.slice(2))));
-      if (computed !== txid.toLowerCase()) throw new BroadcastError('tx_hash_mismatch');
-      await input.db.prepare(`UPDATE pay_sweeps SET status = 'broadcasting', txid = ?, decided_at = ? WHERE id = ?`)
-        .bind(txid, input.now, id).run();
-      rows.push(out({ status: 'broadcasting', id, txid }));
+      preparedTxid = bytesToHex(keccak256(hexToBytes(raw.slice(2))));
+
+      // Сначала D1 фиксирует точные подписанные байты и txid, только затем
+      // вызывается RPC. Если ответ потеряется, повтор будет тем же tx с тем же nonce.
+      const prepared = await input.db.batch([
+        input.db.prepare(
+          `UPDATE pay_evm_sweep_intents SET txid = ?, raw_tx = ?, status = 'prepared', updated_at = ?
+            WHERE sweep_id = ? AND claim_id = ? AND status = 'signing' AND nonce = ?`,
+        ).bind(preparedTxid, raw, input.now, id, claimId, reservation.nonce),
+        input.db.prepare(
+          `UPDATE pay_sweeps SET status = 'broadcasting', txid = ?, decided_at = ?
+            WHERE id = ? AND status = 'queued'
+              AND EXISTS (SELECT 1 FROM pay_evm_sweep_intents
+                           WHERE sweep_id = ? AND claim_id = ? AND status = 'prepared' AND txid = ?)`,
+        ).bind(preparedTxid, input.now, id, id, claimId, preparedTxid),
+      ]);
+      if (d1Changes(prepared[0]) !== 1 || d1Changes(prepared[1]) !== 1) {
+        await input.db.batch([
+          input.db.prepare(
+            `UPDATE pay_sweeps SET status = 'queued', txid = NULL
+              WHERE id = ? AND status = 'broadcasting' AND txid = ?`,
+          ).bind(id, preparedTxid),
+          input.db.prepare(
+            `DELETE FROM pay_evm_sweep_intents WHERE sweep_id = ? AND claim_id = ? AND status = 'prepared'`,
+          ).bind(id, claimId),
+        ]).catch(() => null);
+        throw new SweepError('sweep_prepare_conflict');
+      }
+      preparedPersisted = true;
+
+      await broadcastPreparedEvm(input.rpc, { txid: preparedTxid, raw });
+      await input.db.prepare(
+        `UPDATE pay_evm_sweep_intents SET status = 'broadcast', error = '', updated_at = ?
+          WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(input.now, id, claimId).run();
+      rows.push(out({ status: 'broadcasting', id, txid: preparedTxid }));
       total += candidate.usdtMicro;
     } catch (e) {
       const code = e instanceof BroadcastError ? e.code
         : e instanceof SweepError ? e.code
           : e instanceof Error ? e.message : 'unknown';
-      if (lockKey) await releaseNonce(input.db, lockKey);
+      if (preparedPersisted) {
+        // RPC timeout/mismatch — транзакция могла уже уйти. Не освобождаем nonce,
+        // не помечаем сбор failed, сохраняем точный txid/raw для cron-восстановления.
+        await input.db.prepare(
+          `UPDATE pay_evm_sweep_intents SET error = ?, updated_at = ?
+            WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+        ).bind(String(code).slice(0, 200), input.now, id, claimId).run().catch(() => null);
+        await writeSweepAudit(input.db, input.actor, address, candidate.usdtMicro, input.chain, `broadcast_pending:${code}`, input.now);
+        rows.push(out({ status: 'broadcasting', id, txid: preparedTxid, error: `broadcast_pending:${code}` }));
+        total += candidate.usdtMicro;
+        continue;
+      }
+      await releaseSweepIntent(input.db, id, claimId, reservation ?? undefined);
       await input.db.prepare(`UPDATE pay_sweeps SET status = 'failed', error = ?, decided_at = ? WHERE id = ? AND status = 'queued'`)
         .bind(String(code).slice(0, 200), input.now, id).run().catch(() => null);
       await writeSweepAudit(input.db, input.actor, address, candidate.usdtMicro, input.chain, `failed:${code}`, input.now);
@@ -377,6 +492,114 @@ export async function runEvmSweep(input: RunSweepInput): Promise<RunSweepResult>
     rows, skipped: found.skipped, unreadable: found.unreadable,
     minMicro: SWEEP_MIN_MICRO, gasLimit: Number(SWEEP_GAS_LIMIT),
   };
+}
+
+/**
+ * Уборка claims, оборванных до первой отправки, и повтор точно тех же подписанных
+ * байтов после неопределённого RPC-ответа. Старые `queued` строки без intent из
+ * версии до миграции намеренно не освобождаются автоматически: у них нет txid,
+ * и только проверка сети человеком может решить, ушёл ли тот перевод.
+ */
+export async function resumeEvmSweepIntents(
+  db: D1Database,
+  rpc: Pick<EvmRpc, 'sendRawTransaction' | 'transactionReceipt'>,
+  chain: PayChain,
+  now = Date.now(),
+  limit = 20,
+): Promise<{ expired: number; checked: number; rebroadcast: number; pending: number }> {
+  const cutoff = now - SWEEP_SIGNING_LEASE_MS;
+  const stale = await db.prepare(
+    `SELECT sweep_id, claim_id, nonce_key FROM pay_evm_sweep_intents
+      WHERE chain = ? AND status = 'signing' AND created_at <= ? ORDER BY created_at ASC LIMIT ?`,
+  ).bind(chain, cutoff, Math.max(1, Math.min(100, limit))).all<{
+    sweep_id: string; claim_id: string; nonce_key: string | null;
+  }>();
+  let expired = 0;
+  for (const row of (stale.results ?? []) as Array<{ sweep_id: string; claim_id: string; nonce_key: string | null }>) {
+    const deleted = await db.prepare(
+      `DELETE FROM pay_evm_sweep_intents
+        WHERE sweep_id = ? AND claim_id = ? AND status = 'signing' AND created_at <= ?`,
+    ).bind(row.sweep_id, row.claim_id, cutoff).run();
+    if (d1Changes(deleted) !== 1) continue;
+
+    // The intent CAS wins before any nonce release or status change. If a signer
+    // persisted its raw bytes first, this deletion affects nothing and recovery
+    // preserves the nonce + intent for exact-byte rebroadcast.
+    const reference = `sweep:${row.sweep_id}:${row.claim_id}`;
+    if (row.nonce_key) await releaseNonce(db, String(row.nonce_key), reference);
+    await db.prepare('DELETE FROM pay_operations WHERE scope = ? AND request_hash = ?')
+      .bind('evm_nonce', reference).run().catch(() => null);
+    await db.prepare(
+      `UPDATE pay_sweeps SET status = 'failed', error = 'interrupted_before_broadcast', decided_at = ?
+        WHERE id = ? AND status = 'queued'`,
+    ).bind(now, row.sweep_id).run().catch(() => null);
+    expired += 1;
+  }
+
+  const due = await db.prepare(
+    `SELECT i.sweep_id, i.claim_id, i.txid, i.raw_tx, s.status AS sweep_status, s.txid AS sweep_txid
+       FROM pay_evm_sweep_intents i JOIN pay_sweeps s ON s.id = i.sweep_id
+      WHERE i.chain = ? AND i.status IN ('prepared', 'broadcast') AND i.raw_tx <> ''
+        AND i.txid IS NOT NULL AND i.updated_at <= ?
+      ORDER BY i.updated_at ASC LIMIT ?`,
+  ).bind(chain, now - 60_000, Math.max(1, Math.min(100, limit))).all<{
+    sweep_id: string; claim_id: string; txid: string; raw_tx: string;
+    sweep_status: string; sweep_txid: string | null;
+  }>();
+  const result = { expired, checked: 0, rebroadcast: 0, pending: 0 };
+  for (const row of (due.results ?? []) as Array<{
+    sweep_id: string; claim_id: string; txid: string; raw_tx: string;
+    sweep_status: string; sweep_txid: string | null;
+  }>) {
+    result.checked += 1;
+    let sweepStatus = row.sweep_status;
+    let sweepTxid = String(row.sweep_txid ?? '').toLowerCase();
+    if (sweepStatus === 'queued' && !sweepTxid) {
+      const repaired = await db.prepare(
+        `UPDATE pay_sweeps SET status = 'broadcasting', txid = ?, decided_at = ?
+          WHERE id = ? AND status = 'queued' AND (txid IS NULL OR txid = '')
+            AND EXISTS (SELECT 1 FROM pay_evm_sweep_intents
+                         WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast') AND txid = ?)`,
+      ).bind(row.txid, now, row.sweep_id, row.sweep_id, row.claim_id, row.txid).run();
+      if (d1Changes(repaired) === 1) { sweepStatus = 'broadcasting'; sweepTxid = String(row.txid).toLowerCase(); }
+    }
+    // A shallow success receipt may have moved the visible sweep to `sent`. If
+    // that receipt disappears during a reorg, re-broadcast the exact same bytes;
+    // the saved nonce/txid make this safe, while leaving the row open prevents a
+    // second sweep from being created for the same address.
+    if ((sweepStatus !== 'broadcasting' && sweepStatus !== 'sent')
+      || sweepTxid !== String(row.txid).toLowerCase()) {
+      result.pending += 1;
+      continue;
+    }
+    const receipt = await rpc.transactionReceipt(row.txid).catch(() => null);
+    if (receipt) {
+      // `applyEvmSweepConfirmations` owns sent/confirmed/reverted transitions.
+      // Receipt present but shallow: leave the nonce and exact intent untouched.
+      await db.prepare(
+        `UPDATE pay_evm_sweep_intents SET updated_at = ?
+          WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(now, row.sweep_id, row.claim_id).run().catch(() => null);
+      result.pending += 1;
+      continue;
+    }
+    try {
+      await broadcastPreparedEvm(rpc as EvmRpc, { txid: row.txid, raw: row.raw_tx });
+      await db.prepare(
+        `UPDATE pay_evm_sweep_intents SET status = 'broadcast', error = '', updated_at = ?
+          WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(now, row.sweep_id, row.claim_id).run();
+      result.rebroadcast += 1;
+    } catch (e) {
+      await db.prepare(
+        `UPDATE pay_evm_sweep_intents SET error = ?, updated_at = ?
+          WHERE sweep_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind((e instanceof Error ? e.message : String(e)).slice(0, 200), now, row.sweep_id, row.claim_id)
+        .run().catch(() => null);
+      result.pending += 1;
+    }
+  }
+  return result;
 }
 
 /** Короткий стабильный хеш строки (FNV-1a) — часть id записи. */
@@ -460,20 +683,48 @@ export async function applyEvmSweepConfirmations(
     // состоялся»: деньги на том же адресе, и повторный сбор по «мы её не видим»
     // создал бы вторую транзакцию с тем же источником.
     if (!receipt) { out.pending += 1; continue; }
-    if (!receipt.status) {
-      await db.prepare(`UPDATE pay_sweeps SET status = 'failed', error = 'reverted', decided_at = ? WHERE id = ?`)
-        .bind(now, row.id).run();
-      out.reverted += 1;
-      continue;
-    }
     const head = await rpc.blockNumber();
     const block = receipt.blockNumber ?? head;
-    if (head - block + 1 < confirmations) {
-      if (row.status === 'broadcasting') await db.prepare(`UPDATE pay_sweeps SET status = 'sent' WHERE id = ?`).bind(row.id).run();
+    const depth = head - block + 1;
+    if (depth < confirmations) {
+      // Only a successful shallow receipt moves to `sent`; a shallow revert
+      // remains `broadcasting` until it is deep enough to safely close/refund.
+      // CAS prevents an older shallow check racing a final confirmation and
+      // downgrading `confirmed` back to `sent`.
+      if (receipt.status && row.status === 'broadcasting') {
+        await db.prepare(
+          `UPDATE pay_sweeps SET status = 'sent'
+            WHERE id = ? AND status = 'broadcasting' AND txid = ?`,
+        ).bind(row.id, row.txid).run();
+      }
       out.pending += 1;
       continue;
     }
-    await db.prepare(`UPDATE pay_sweeps SET status = 'confirmed', decided_at = ? WHERE id = ?`).bind(now, row.id).run();
+
+    // A sweep may be checked by overlapping cron invocations. Final state and
+    // intent cleanup are atomic and conditional on the observed txid/state so a
+    // stale receipt cannot overwrite another verifier's terminal decision.
+    const finalStatus = receipt.status ? 'confirmed' : 'failed';
+    const finalError = receipt.status ? '' : 'reverted';
+    const finalized = await db.batch([
+      db.prepare(
+        `UPDATE pay_sweeps SET status = ?, error = ?, decided_at = ?
+          WHERE id = ? AND status IN ('broadcasting', 'sent') AND txid = ?`,
+      ).bind(finalStatus, finalError, now, row.id, row.txid),
+      db.prepare(
+        `DELETE FROM pay_evm_sweep_intents
+          WHERE sweep_id = ? AND chain = ? AND txid = ?
+            AND EXISTS (SELECT 1 FROM pay_sweeps WHERE id = ? AND status = ? AND txid = ?)`,
+      ).bind(row.id, row.chain, row.txid, row.id, finalStatus, row.txid),
+    ]);
+    if (d1Changes(finalized[0]) !== 1) {
+      out.pending += 1;
+      continue;
+    }
+    if (!receipt.status) {
+      out.reverted += 1;
+      continue;
+    }
     await writeSweepAudit(db, 'cron', row.address, Number(row.amount_micro), row.chain, 'confirmed', now);
     out.confirmed += 1;
   }

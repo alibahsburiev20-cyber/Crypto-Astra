@@ -19,15 +19,19 @@
 import { chainSpecFor, enabledChains } from '../chain';
 import { payFlags, type PayFlags } from '../flags';
 import type { PayChain } from '../units';
-import { markBroadcast, PayoutError, type WithdrawalRow } from '../payouts';
+import { getWithdrawal, PayoutError, type WithdrawalRow } from '../payouts';
 import { DEFAULT_MAX_GAS_PRICE_WEI } from './broadcast';
 import { evmHotWalletState, formatBnb, gasCostWei } from './balances';
-import { BroadcastError, evmRpcFor, evmSignerClient, payoutGas, sendUsdtEvm } from './broadcast';
+import {
+  BroadcastError, broadcastPreparedEvm, evmRpcFor, evmSignerClient, payoutGas,
+  prepareUsdtEvm, type SendResult,
+} from './broadcast';
 import type { ChainSpec } from '../chain';
 import type { EvmRpc } from './rpc';
 import type { EvmSignerClient } from './broadcast';
 import type { Env } from '../../env';
 import { releaseNonce, reserveNonce } from './payouts';
+import { isPayoutsStopped } from '../reconcile';
 
 /**
  * Сколько заявок автомат отправляет за один проход.
@@ -105,6 +109,150 @@ export interface PayoutDeps {
   signer?: EvmSignerClient;
 }
 
+const PAYOUT_SIGNING_LEASE_MS = 5 * 60_000;
+
+function changed(result: unknown): number {
+  return Number((result as { meta?: { changes?: number } } | null)?.meta?.changes ?? 0);
+}
+
+function newClaimId(id: string, now: number): string {
+  const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  return `${now.toString(36)}-${id.slice(0, 12)}-${random.slice(0, 16)}`;
+}
+
+async function claimPayoutIntent(input: {
+  db: D1Database; withdrawalId: string; attempt: number; claimId: string;
+  chain: PayChain; chainId: number; owner: string; contract: string; recipient: string;
+  amountMicro: number; reserveGasWei: bigint; now: number;
+}): Promise<boolean> {
+  const result = await input.db.prepare(
+    `INSERT OR IGNORE INTO pay_evm_payout_intents
+       (withdrawal_id, attempt, claim_id, chain, chain_id, owner, contract, recipient,
+        amount_micro, reserved_gas_wei, status, created_at, updated_at)
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'signing', ?, ?
+       FROM pay_withdrawals
+      WHERE id = ? AND status = 'reserved' AND (txid IS NULL OR txid = '')`,
+  ).bind(
+    input.withdrawalId, input.attempt, input.claimId, input.chain, input.chainId,
+    input.owner.toLowerCase(), input.contract.toLowerCase(), input.recipient.toLowerCase(),
+    input.amountMicro, input.reserveGasWei.toString(), input.now, input.now, input.withdrawalId,
+  ).run();
+  return changed(result) === 1;
+}
+
+async function releasePayoutClaim(
+  db: D1Database, withdrawalId: string, claimId: string, reservation?: { key: string },
+): Promise<void> {
+  const reference = `payout:${withdrawalId}:${claimId}`;
+  const row = await db.prepare(
+    `SELECT nonce_key, status FROM pay_evm_payout_intents
+      WHERE withdrawal_id = ? AND claim_id = ?`,
+  ).bind(withdrawalId, claimId).first<{ nonce_key: string | null; status: string }>();
+
+  // Delete the signing claim first. If it has already become prepared, or a
+  // recovery worker has replaced/removed it, do not release any lock from that
+  // state. When the row is gone, a late signer may still own an unpersisted
+  // nonce reservation; request_hash scopes that cleanup to this claim only.
+  if (row && row.status !== 'signing') return;
+  if (row) {
+    const deleted = await db.prepare(
+      `DELETE FROM pay_evm_payout_intents WHERE withdrawal_id = ? AND claim_id = ? AND status = 'signing'`,
+    ).bind(withdrawalId, claimId).run();
+    if (changed(deleted) !== 1) return;
+  }
+
+  const keys = new Set([reservation?.key, row?.nonce_key].filter((key): key is string => Boolean(key)));
+  for (const key of keys) await releaseNonce(db, key, reference);
+  await db.prepare('DELETE FROM pay_operations WHERE scope = ? AND request_hash = ?')
+    .bind('evm_nonce', reference).run().catch(() => null);
+}
+
+async function updatePayoutNonce(
+  db: D1Database, withdrawalId: string, claimId: string, reservation: { nonce: number; key: string }, now: number,
+): Promise<void> {
+  const result = await db.prepare(
+    `UPDATE pay_evm_payout_intents SET nonce = ?, nonce_key = ?, updated_at = ?
+      WHERE withdrawal_id = ? AND claim_id = ? AND status = 'signing'`,
+  ).bind(reservation.nonce, reservation.key, now, withdrawalId, claimId).run();
+  if (changed(result) !== 1) throw new PayoutError('payout_claim_lost');
+}
+
+async function intentReserves(db: D1Database, chain: PayChain, owner: string): Promise<{ amountMicro: number; gasWei: bigint }> {
+  const { results } = await db.prepare(
+    `SELECT amount_micro, reserved_gas_wei FROM pay_evm_payout_intents
+      WHERE chain = ? AND owner = ? AND status IN ('signing', 'prepared', 'broadcast')`,
+  ).bind(chain, owner.toLowerCase()).all<{ amount_micro: number; reserved_gas_wei: string }>();
+  let amountMicro = 0;
+  let gasWei = 0n;
+  for (const row of (results ?? []) as Array<{ amount_micro: number; reserved_gas_wei: string }>) {
+    amountMicro += Number(row.amount_micro);
+    try { gasWei += BigInt(String(row.reserved_gas_wei ?? '0')); } catch { gasWei += 0n; }
+  }
+  return { amountMicro, gasWei };
+}
+
+async function storePreparedPayout(input: {
+  db: D1Database; withdrawalId: string; claimId: string; attempt: number; now: number;
+  prepared: SendResult;
+}): Promise<void> {
+  // D1 `batch` is atomic. Both the signed bytes and the visible withdrawal state
+  // commit before any external broadcast request can happen.
+  const result = await input.db.batch([
+    input.db.prepare(
+      `UPDATE pay_evm_payout_intents
+          SET txid = ?, raw_tx = ?, reserved_gas_wei = ?, status = 'prepared', updated_at = ?
+        WHERE withdrawal_id = ? AND claim_id = ? AND status = 'signing'`,
+    ).bind(input.prepared.txid, input.prepared.raw, input.prepared.maxCostWei.toString(), input.now,
+      input.withdrawalId, input.claimId),
+    input.db.prepare(
+      `UPDATE pay_withdrawals SET status = 'broadcasting', txid = ?, decided_at = ?
+        WHERE id = ? AND status = 'reserved' AND (txid IS NULL OR txid = '')
+          AND EXISTS (SELECT 1 FROM pay_evm_payout_intents
+                       WHERE withdrawal_id = ? AND claim_id = ? AND status = 'prepared' AND txid = ?)`,
+    ).bind(input.prepared.txid, input.now, input.withdrawalId,
+      input.withdrawalId, input.claimId, input.prepared.txid),
+    input.db.prepare(
+      `INSERT INTO pay_payouts (id, withdrawal_id, attempt, txid, signed_at, broadcast_at, result, error)
+       SELECT ?, ?, ?, ?, ?, NULL, 'prepared', ''
+        WHERE EXISTS (SELECT 1 FROM pay_withdrawals
+                       WHERE id = ? AND status = 'broadcasting' AND txid = ?)
+       ON CONFLICT (withdrawal_id, attempt) DO NOTHING`,
+    ).bind(`po_${input.withdrawalId}_${input.attempt}`, input.withdrawalId, input.attempt,
+      input.prepared.txid, input.now, input.withdrawalId, input.prepared.txid),
+  ]);
+  if (changed(result[0]) !== 1 || changed(result[1]) !== 1 || changed(result[2]) !== 1) {
+    // No network request has happened yet, so this is the one safe rollback path.
+    await input.db.batch([
+      input.db.prepare(
+        `UPDATE pay_withdrawals SET status = 'reserved', txid = NULL
+          WHERE id = ? AND status = 'broadcasting' AND txid = ?`,
+      ).bind(input.withdrawalId, input.prepared.txid),
+      input.db.prepare(
+        `DELETE FROM pay_payouts WHERE withdrawal_id = ? AND attempt = ? AND txid = ? AND result = 'prepared'`,
+      ).bind(input.withdrawalId, input.attempt, input.prepared.txid),
+      input.db.prepare(
+        `DELETE FROM pay_evm_payout_intents WHERE withdrawal_id = ? AND claim_id = ? AND status = 'prepared'`,
+      ).bind(input.withdrawalId, input.claimId),
+    ]).catch(() => null);
+    throw new PayoutError('payout_prepare_conflict');
+  }
+}
+
+async function markPayoutBroadcast(db: D1Database, withdrawalId: string, attempt: number, txid: string, now: number): Promise<void> {
+  await db.batch([
+    db.prepare(
+      `UPDATE pay_evm_payout_intents SET status = 'broadcast', error = '', updated_at = ?
+        WHERE withdrawal_id = ? AND txid = ? AND status IN ('prepared', 'broadcast')`,
+    ).bind(now, withdrawalId, txid),
+    db.prepare(
+      `UPDATE pay_payouts SET result = 'broadcast', error = '', broadcast_at = ?
+        WHERE withdrawal_id = ? AND attempt = ? AND txid = ? AND result IN ('prepared', 'broadcast')`,
+    ).bind(now, withdrawalId, attempt, txid),
+  ]);
+}
+
 export async function sendOneEvmPayout(
   env: Env,
   spec: ChainSpec,
@@ -113,11 +261,18 @@ export async function sendOneEvmPayout(
   flags: PayFlags = payFlags(env),
   deps: PayoutDeps = {},
 ): Promise<EvmPayoutResult> {
+  if (!flags.payments) {
+    return { ok: false, kind: 'error', code: 'payments_disabled', http: 503, message: 'payments_disabled' };
+  }
+  if (!flags.payouts) {
+    return { ok: false, kind: 'error', code: 'payouts_disabled', http: 503, message: 'payouts_disabled' };
+  }
+  if (await isPayoutsStopped(env.DB)) {
+    return { ok: false, kind: 'error', code: 'payouts_stopped', http: 409, message: 'payouts_stopped' };
+  }
+
   const owner = String(env.PAY_HOT_ADDRESS ?? '').trim();
   const cap = maxGasPriceWei(spec.chain, env.PAY_MAX_GAS_PRICE_WEI);
-  // `normalizeAddress` бросает на чужом формате (TRON-адрес в `toChecksumAddress`
-  // — это `bad_evm_address`, а не «заявка на другую сеть»), поэтому в `try`.
-  // Иначе «игрок вписал base58 в polygon-заявку» даёт 500 вместо внятного 422.
   let recipient: string;
   try {
     recipient = spec.normalizeAddress(String(input.address ?? ''));
@@ -127,14 +282,9 @@ export async function sendOneEvmPayout(
   if (!recipient || !spec.isAddress(recipient)) {
     return await fail(env.DB, input, 'bad_destination_chain', 422, now);
   }
-  // Ноду берём СПЕКУ заявки, а не активную цепь: `PAY_CHAIN` может смениться
-  // между «игрок подал заявку на Polygon» и «автомат отправляет», и через
-  // BNB-RPC мы искали бы квитанцию polygon-перевода.
   const rpc = deps.rpc ?? evmRpcFor(env, fetch, spec);
   const chainId = Number(spec.chainId ?? 0);
-  if (!chainId) {
-    return await fail(env.DB, input, 'chain_id_missing', 503, now);
-  }
+  if (!chainId) return await fail(env.DB, input, 'chain_id_missing', 503, now);
 
   let gas: { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
   try {
@@ -143,59 +293,109 @@ export async function sendOneEvmPayout(
     return await noteAndReturn(env.DB, input, e, now);
   }
 
-  // «Нечем платить» говорим сразу и ничего не подписываем.
-  const need = gasCostWei(gas.maxFeePerGas);
-  const wallet = await evmHotWalletState(rpc, spec.contract, owner, input.amountMicro, need, spec.chain);
-  // Отдельно и ДО блокировки: «баланс не прочитан» — не «платить можно».
-  // `evmHotWalletState` на отказе ноды возвращает `blocker: null`, и проверка
-  // только `blocker` означала бы «подпишим и отправим, не зная, есть ли чем»:
-  // ровно тот класс ошибки, где транзакция уходит с пустого адреса, а заявка
-  // висит в `broadcasting`. 503 — потому что чинить надо ноду, а не кошелёк.
-  if (wallet.error) {
-    await logSendFailure(env.DB, input.id, `wallet_unreadable:${wallet.error}`, now);
-    return { ok: false, kind: 'error', code: wallet.error, http: 503, message: `wallet_balance_unreadable:${wallet.error}` };
-  }
-  if (wallet.blocker) {
-    await logSendFailure(env.DB, input.id, wallet.blocker, now);
-    return {
-      ok: false,
-      kind: 'blocked',
-      code: wallet.blocker,
-      http: 409,
-      wallet: {
-        address: wallet.address, usdt: wallet.usdt, shortfall: wallet.shortfall,
-        bnb: wallet.bnb, needBnb: formatBnb(need),
-      },
-    };
-  }
-
+  const claimId = newClaimId(input.id, now);
+  const estimatedGas = gasCostWei(gas.maxFeePerGas);
+  let claimed = false;
   let reservation: { nonce: number; key: string } | null = null;
-  let broadcastStarted = false;
+  let preparedPersisted = false;
   try {
-    reservation = await reserveNonce(env.DB, rpc, chainId, owner, now);
-    const sent = await sendUsdtEvm(rpc, deps.signer ?? evmSignerClient(env), {
+    claimed = await claimPayoutIntent({
+      db: env.DB, withdrawalId: input.id, attempt: input.attempt, claimId,
+      chain: spec.chain, chainId, owner, contract: spec.contract, recipient,
+      amountMicro: input.amountMicro, reserveGasWei: estimatedGas, now,
+    });
+    if (!claimed) {
+      return { ok: false, kind: 'error', code: 'payout_in_progress', http: 409, message: 'payout_in_progress' };
+    }
+
+    // Claims count as commitments before reading balances. Two concurrent sends
+    // therefore cannot both see the same unreserved USDT and spend it twice.
+    let reserves = await intentReserves(env.DB, spec.chain, owner);
+    let wallet = await evmHotWalletState(rpc, spec.contract, owner, reserves.amountMicro, reserves.gasWei, spec.chain);
+    if (wallet.error) {
+      await releasePayoutClaim(env.DB, input.id, claimId);
+      claimed = false;
+      await logSendFailure(env.DB, input.id, `wallet_unreadable:${wallet.error}`, now);
+      return { ok: false, kind: 'error', code: wallet.error, http: 503, message: `wallet_balance_unreadable:${wallet.error}` };
+    }
+    if (wallet.blocker) {
+      await releasePayoutClaim(env.DB, input.id, claimId);
+      claimed = false;
+      await logSendFailure(env.DB, input.id, wallet.blocker, now);
+      return {
+        ok: false, kind: 'blocked', code: wallet.blocker, http: 409,
+        wallet: {
+          address: wallet.address, usdt: wallet.usdt, shortfall: wallet.shortfall,
+          bnb: wallet.bnb, needBnb: formatBnb(reserves.gasWei),
+        },
+      };
+    }
+
+    const nonceReference = `payout:${input.id}:${claimId}`;
+    reservation = await reserveNonce(env.DB, rpc, chainId, owner, now, 3, nonceReference);
+    await updatePayoutNonce(env.DB, input.id, claimId, reservation, now);
+
+    const signed = await prepareUsdtEvm(rpc, deps.signer ?? evmSignerClient(env), {
       owner, recipient, amountMicro: input.amountMicro, contract: spec.contract,
       chainId, chain: spec.chain, nonce: reservation.nonce, maxGasPriceWei: cap,
     });
-    broadcastStarted = true;
-    const withdrawal = await markBroadcast(env.DB, input.id, { txid: sent.txid, attempt: input.attempt }, now);
+    const gasUpdate = await env.DB.prepare(
+      `UPDATE pay_evm_payout_intents SET reserved_gas_wei = ?, updated_at = ?
+        WHERE withdrawal_id = ? AND claim_id = ? AND status = 'signing'`,
+    ).bind(signed.maxCostWei.toString(), now, input.id, claimId).run();
+    if (changed(gasUpdate) !== 1) throw new PayoutError('payout_claim_lost');
+
+    // Gas can move between the initial estimate and signing. Recheck the full
+    // outstanding commitment against the exact signed transaction before commit.
+    reserves = await intentReserves(env.DB, spec.chain, owner);
+    wallet = await evmHotWalletState(rpc, spec.contract, owner, reserves.amountMicro, reserves.gasWei, spec.chain);
+    if (wallet.error) throw new BroadcastError(wallet.error);
+    if (wallet.blocker) {
+      await releasePayoutClaim(env.DB, input.id, claimId, reservation);
+      claimed = false;
+      reservation = null;
+      await logSendFailure(env.DB, input.id, wallet.blocker, now);
+      return {
+        ok: false, kind: 'blocked', code: wallet.blocker, http: 409,
+        wallet: {
+          address: wallet.address, usdt: wallet.usdt, shortfall: wallet.shortfall,
+          bnb: wallet.bnb, needBnb: formatBnb(reserves.gasWei),
+        },
+      };
+    }
+
+    await storePreparedPayout({ db: env.DB, withdrawalId: input.id, claimId, attempt: input.attempt, now, prepared: signed });
+    preparedPersisted = true;
+
+    // From here on, never release the nonce or create a new transaction for this
+    // withdrawal. A timeout is ambiguous; recovery rebroadcasts these exact bytes.
+    await broadcastPreparedEvm(rpc, signed);
+    await markPayoutBroadcast(env.DB, input.id, input.attempt, signed.txid, now);
+    const withdrawal = await getWithdrawal(env.DB, input.id);
     return {
-      ok: true, txid: sent.txid, nonce: sent.nonce, maxCostWei: sent.maxCostWei,
-      explorer: spec.txUrl(sent.txid), withdrawal,
+      ok: true, txid: signed.txid, nonce: signed.nonce, maxCostWei: signed.maxCostWei,
+      explorer: spec.txUrl(signed.txid), withdrawal,
     };
   } catch (e) {
-    // В сеть ничего не ушло — замок освобождаем, иначе этот nonce зарезервирован
-    // навечно и следующая отправка уйдёт с номером через один.
-    if (reservation && !broadcastStarted) await releaseNonce(env.DB, reservation.key);
-    // Ни одну ошибку «до отправки» НЕ записываем как попытку через
-    // `markBroadcast`: без txid он переводит заявку в `failed`, а `failed` без
-    // возвратной проводки — это «деньги с игрока списаны и похоронены». Возврат
-    // делает `failWithdrawal`, и решать «отказ или ждать» должен человек (или
-    // сверка по квитанции), а не сорванная подпись. Заявка остаётся
-    // `reserved` и будет повторена следующим проходом; здесь только след в
-    // журнале, чтобы оператор видел причину.
-    if (!broadcastStarted) return await noteAndReturn(env.DB, input, e, now);
-    return errorResult(e);
+    if (claimed && !preparedPersisted) {
+      await releasePayoutClaim(env.DB, input.id, claimId, reservation ?? undefined);
+      reservation = null;
+      return await noteAndReturn(env.DB, input, e, now);
+    }
+    if (preparedPersisted) {
+      await env.DB.prepare(
+        `UPDATE pay_evm_payout_intents SET error = ?, updated_at = ?
+          WHERE withdrawal_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(messageOf(e).slice(0, 200), now, input.id, claimId).run().catch(() => null);
+      await logSendFailure(env.DB, input.id, `broadcast_pending:${messageOf(e).slice(0, 160)}`, now);
+      const failure = errorResult(e);
+      const failureCode = failure.ok ? 'unknown' : failure.code;
+      return {
+        ok: false, kind: 'error', code: 'broadcast_pending', http: 503,
+        message: `broadcast_pending:${failureCode}`,
+      };
+    }
+    return await noteAndReturn(env.DB, input, e, now);
   }
 }
 
@@ -273,6 +473,105 @@ export interface PayoutQueueRow {
 }
 
 /**
+ * Довести EVM-отправки после падения isolate/RPC timeout. Безопасно повторяем
+ * только сохранённые raw bytes; `signing` без raw никогда не дошёл до сети и
+ * снимается по lease, причём старый процесс уже не пройдёт claim_id-проверку.
+ */
+export async function resumeEvmPayoutIntents(
+  db: D1Database,
+  rpc: EvmRpc,
+  chain: PayChain,
+  now = Date.now(),
+  limit = 20,
+): Promise<{ expired: number; checked: number; rebroadcast: number; pending: number }> {
+  const cutoff = now - PAYOUT_SIGNING_LEASE_MS;
+  const stale = await db.prepare(
+    `SELECT withdrawal_id, claim_id, nonce_key FROM pay_evm_payout_intents
+      WHERE chain = ? AND status = 'signing' AND created_at <= ? ORDER BY created_at ASC LIMIT ?`,
+  ).bind(chain, cutoff, Math.max(1, Math.min(100, limit))).all<{
+    withdrawal_id: string; claim_id: string; nonce_key: string | null;
+  }>();
+  let expired = 0;
+  for (const row of (stale.results ?? []) as Array<{ withdrawal_id: string; claim_id: string; nonce_key: string | null }>) {
+    const deleted = await db.prepare(
+      `DELETE FROM pay_evm_payout_intents
+        WHERE withdrawal_id = ? AND claim_id = ? AND status = 'signing' AND created_at <= ?`,
+    ).bind(row.withdrawal_id, row.claim_id, cutoff).run();
+    if (changed(deleted) !== 1) continue;
+
+    // Claim deletion wins before releasing its nonce. CAS prevents racing a
+    // signer that has already persisted raw bytes; request_hash prevents an old
+    // cleanup from removing a reservation subsequently acquired by another claim.
+    const reference = `payout:${row.withdrawal_id}:${row.claim_id}`;
+    if (row.nonce_key) await releaseNonce(db, String(row.nonce_key), reference);
+    await db.prepare('DELETE FROM pay_operations WHERE scope = ? AND request_hash = ?')
+      .bind('evm_nonce', reference).run().catch(() => null);
+    expired += 1;
+    await logSendFailure(db, row.withdrawal_id, 'signing_claim_expired_before_broadcast', now);
+  }
+
+  const due = await db.prepare(
+    `SELECT i.withdrawal_id, i.attempt, i.claim_id, i.txid, i.raw_tx, i.updated_at,
+            w.status AS withdrawal_status, w.txid AS withdrawal_txid
+       FROM pay_evm_payout_intents i JOIN pay_withdrawals w ON w.id = i.withdrawal_id
+      WHERE i.chain = ? AND i.status IN ('prepared', 'broadcast') AND i.raw_tx <> ''
+        AND i.txid IS NOT NULL AND i.updated_at <= ?
+      ORDER BY i.updated_at ASC LIMIT ?`,
+  ).bind(chain, now - 60_000, Math.max(1, Math.min(100, limit))).all<{
+    withdrawal_id: string; attempt: number; claim_id: string; txid: string; raw_tx: string;
+    updated_at: number; withdrawal_status: string; withdrawal_txid: string | null;
+  }>();
+  const result = { expired, checked: 0, rebroadcast: 0, pending: 0 };
+  for (const row of (due.results ?? []) as Array<{
+    withdrawal_id: string; attempt: number; claim_id: string; txid: string; raw_tx: string;
+    updated_at: number; withdrawal_status: string; withdrawal_txid: string | null;
+  }>) {
+    result.checked += 1;
+    let status = row.withdrawal_status;
+    let txid = String(row.withdrawal_txid ?? '').toLowerCase();
+    // Recovery for a prepared D1 intent is safe: no code is allowed to broadcast
+    // before both the raw bytes and the matching withdrawal txid commit.
+    if (status === 'reserved' && !txid) {
+      const fixed = await db.prepare(
+        `UPDATE pay_withdrawals SET status = 'broadcasting', txid = ?, decided_at = ?
+          WHERE id = ? AND status = 'reserved' AND (txid IS NULL OR txid = '')
+            AND EXISTS (SELECT 1 FROM pay_evm_payout_intents
+                         WHERE withdrawal_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast') AND txid = ?)`,
+      ).bind(row.txid, now, row.withdrawal_id, row.withdrawal_id, row.claim_id, row.txid).run();
+      if (changed(fixed) === 1) { status = 'broadcasting'; txid = String(row.txid).toLowerCase(); }
+    }
+    if (status !== 'broadcasting' || txid !== String(row.txid).toLowerCase()) {
+      result.pending += 1;
+      continue;
+    }
+    const receipt = await rpc.transactionReceipt(row.txid).catch(() => null);
+    if (receipt) {
+      // A shallow receipt is already being finalized by the confirmation pass;
+      // don't rebroadcast an included transaction (especially a provisional
+      // revert). The next cron pass will re-evaluate its depth.
+      await db.prepare(
+        `UPDATE pay_evm_payout_intents SET updated_at = ?
+          WHERE withdrawal_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(now, row.withdrawal_id, row.claim_id).run().catch(() => null);
+      result.pending += 1;
+      continue;
+    }
+    try {
+      await broadcastPreparedEvm(rpc, { txid: row.txid, raw: row.raw_tx });
+      await markPayoutBroadcast(db, row.withdrawal_id, Number(row.attempt), row.txid, now);
+      result.rebroadcast += 1;
+    } catch (e) {
+      await db.prepare(
+        `UPDATE pay_evm_payout_intents SET error = ?, updated_at = ?
+          WHERE withdrawal_id = ? AND claim_id = ? AND status IN ('prepared', 'broadcast')`,
+      ).bind(messageOf(e).slice(0, 200), now, row.withdrawal_id, row.claim_id).run().catch(() => null);
+      result.pending += 1;
+    }
+  }
+  return result;
+}
+
+/**
  * Очередь на отправку: заявки в `reserved` без `txid`.
  *
  * `reserved`, а не `approved`: резерв — это момент, когда деньги уже списаны с
@@ -324,14 +623,16 @@ export interface PayoutQueueReport {
  */
 export async function runEvmPayoutQueue(
   env: Env,
-  opts: { now?: number; limit?: number; flags?: PayFlags; deps?: PayoutDeps } = {},
+  opts: { now?: number; limit?: number; flags?: PayFlags; deps?: PayoutDeps; manual?: boolean } = {},
 ): Promise<PayoutQueueReport> {
   const now = opts.now ?? Date.now();
   const flags = opts.flags ?? payFlags(env);
   const report: PayoutQueueReport = { stopped: '', attempted: 0, sent: 0, blocked: 0, failed: 0, rows: [] };
 
+  if (!flags.payments) return { ...report, stopped: 'payments_disabled' };
   if (!flags.payouts) return { ...report, stopped: 'payouts_disabled' };
-  if (!flags.autorun) return { ...report, stopped: 'autorun_disabled' };
+  if (!opts.manual && !flags.autorun) return { ...report, stopped: 'autorun_disabled' };
+  if (await isPayoutsStopped(env.DB)) return { ...report, stopped: 'payouts_stopped' };
   if (!String(env.PAY_HOT_ADDRESS ?? '').trim()) return { ...report, stopped: 'hot_wallet_missing' };
   if (!env.SIGNER || !String(env.SIGNER_TOKEN ?? '').trim()) return { ...report, stopped: 'signer_not_configured' };
 
@@ -379,7 +680,8 @@ export async function runEvmPayoutQueue(
       // «не прочитали баланс»/«нет кошелька» — состояние рельса, а не заявки:
       // перебирать очередь вслепую нельзя — первые пять строк просто встанут в
       // `error` и закроют проход с тем же результатом.
-      || result.code === 'chain_error' || result.code === 'hot_wallet_missing') {
+      || result.code === 'chain_error' || result.code === 'hot_wallet_missing'
+      || result.code === 'payouts_stopped') {
       report.stopped = `rail:${result.code}`;
       break;
     }

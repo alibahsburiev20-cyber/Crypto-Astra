@@ -10,11 +10,12 @@ import { describe, expect, it } from 'vitest';
 import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import { payBalanceMicro } from '../../src/pay/ledger';
+import { setPayoutsStop } from '../../src/pay/reconcile';
 import { chainSpecFor } from '../../src/pay/chain';
 import { payFlags } from '../../src/pay/flags';
 import {
   PAYOUT_RUN_LIMIT, formatPayoutQueueReport, maxGasPriceWei, pendingPayoutQueue,
-  runEvmPayoutQueue, sendOneEvmPayout,
+  resumeEvmPayoutIntents, runEvmPayoutQueue, sendOneEvmPayout,
 } from '../../src/pay/evm/payoutSend';
 import { nonceKey, NONCE_SCOPE } from '../../src/pay/evm/payouts';
 import { deriveEvmKey } from '../../src/pay/evm/derivation';
@@ -277,6 +278,43 @@ describe('автомат выплат: флаги и отказы', () => {
     expect(row?.status).toBe('reserved');
   });
 
+  it('подтверждённый вручную проход может отправлять при PAY_AUTORUN=off', async () => {
+    const hotWallet = await hot();
+    const db = await freshDb();
+    const id = await reservedWithdrawal(db, 'w-manual', 'u-manual', 'bsc');
+    const env = envWith({ PAY_AUTORUN: 'off', PAY_HOT_ADDRESS: hotWallet.address }, db);
+    const n = node({ usdt: { [hotWallet.address]: 100_000_000 }, gas: { [hotWallet.address]: 10n ** 18n } });
+
+    const report = await runEvmPayoutQueue(env, {
+      now: T0, manual: true, deps: { rpc: n.rpc, signer: signer(hotWallet.privateKey) },
+    });
+    expect(report).toMatchObject({ stopped: '', attempted: 1, sent: 1, failed: 0 });
+    expect(n.sent).toHaveLength(1);
+    expect((await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind(id)
+      .first<{ status: string }>())?.status).toBe('broadcasting');
+  });
+
+  it('стоп-флаг блокирует direct EVM send и весь проход без RPC/подписи', async () => {
+    const hotWallet = await hot();
+    const db = await freshDb();
+    const id = await reservedWithdrawal(db, 'w-stop', 'u-stop', 'bsc');
+    await setPayoutsStop(db, true, 'operator stop', T0);
+    const env = envWith({ PAY_HOT_ADDRESS: hotWallet.address }, db);
+    const n = node({ usdt: { [hotWallet.address]: 100_000_000 }, gas: { [hotWallet.address]: 10n ** 18n } });
+    const stub = signer(hotWallet.privateKey);
+
+    const direct = await sendOneEvmPayout(env, chainSpecFor(env, 'bsc', payFlags(env)), {
+      id, address: RECIPIENT, amountMicro: 10_000_000, attempt: 1,
+    }, T0, payFlags(env), { rpc: n.rpc, signer: stub });
+    expect(direct).toMatchObject({ ok: false, code: 'payouts_stopped', http: 409 });
+    const report = await runEvmPayoutQueue(env, { now: T0, deps: { rpc: n.rpc, signer: stub } });
+    expect(report).toMatchObject({ stopped: 'payouts_stopped', attempted: 0, sent: 0 });
+    expect(stub.calls).toBe(0);
+    expect(n.sent).toHaveLength(0);
+    expect((await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind(id)
+      .first<{ status: string }>())?.status).toBe('reserved');
+  });
+
   it('выключенные выплаты и отсутствие кошелька/Signer называются отдельно', async () => {
     const db = await freshDb();
     await reservedWithdrawal(db, 'w1', 'u1', 'bsc');
@@ -389,7 +427,7 @@ describe('отправка одной выплаты', () => {
       .toBe(nonceKey(CHAIN_ID, hotWallet.address, 41));
   });
 
-  it('нода ответила чужим хешем — квитанцию не записываем', async () => {
+  it('чужой хеш-ответ RPC не теряет intent: попытка остаётся в безопасном broadcasting', async () => {
     const hotWallet = await hot();
     const db = await freshDb();
     const id = await reservedWithdrawal(db, 'w1', 'u1', 'bsc', 20_000_000);
@@ -402,10 +440,103 @@ describe('отправка одной выплаты', () => {
 
     expect(result.ok).toBe(false);
     if (result.ok) return;
-    expect(result.code).toBe('tx_hash_mismatch');
-    // заявка НЕ помечена отправленной: «в сети есть txid, которого мы не подписывали» — ручная сверка
-    expect((await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?').bind(id).first<{ status: string }>()))
-      .toMatchObject({ status: 'reserved' });
+    expect(result.code).toBe('broadcast_pending');
+    if (!result.ok) expect(result.message).toContain('tx_hash_mismatch');
+    // Сеть могла принять транзакцию, хотя ответила чужим хешем: сохраняем наш
+    // вычисленный txid и raw bytes, чтобы cron мог повторить только тот же tx.
+    const intent = await db.prepare('SELECT status, txid, raw_tx FROM pay_evm_payout_intents WHERE withdrawal_id = ?')
+      .bind(id).first<{ status: string; txid: string; raw_tx: string }>();
+    expect(intent?.status).toBe('prepared');
+    expect(intent?.txid).toMatch(/^[0-9a-f]{64}$/);
+    expect(intent?.raw_tx).toMatch(/^0x/);
+    expect((await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?').bind(id).first<{ status: string; txid: string | null }>()))
+      .toMatchObject({ status: 'broadcasting', txid: intent?.txid });
+  });
+
+  it('при неопределённом RPC-ответе cron повторяет тот же raw tx и тот же nonce', async () => {
+    const hotWallet = await hot();
+    const db = await freshDb();
+    const id = await reservedWithdrawal(db, 'w-timeout', 'u-timeout', 'bsc', 20_000_000);
+    const env = envWith({ PAY_HOT_ADDRESS: hotWallet.address }, db);
+    const n = node({ usdt: { [hotWallet.address]: 100_000_000 }, gas: { [hotWallet.address]: 10n ** 18n }, nonce: 41 });
+    const uncertainRpc = {
+      ...n.rpc,
+      sendRawTransaction: async (rawTx: string) => {
+        n.sent.push(rawTx);
+        throw new EvmRpcError('rpc_timeout');
+      },
+    } as EvmRpc;
+    const first = await sendOneEvmPayout(env, chainSpecFor(env, 'bsc', payFlags(env)), {
+      id, address: RECIPIENT, amountMicro: 20_000_000, attempt: 1,
+    }, T0, payFlags(env), { rpc: uncertainRpc, signer: signer(hotWallet.privateKey) });
+    expect(first).toMatchObject({ ok: false, code: 'broadcast_pending' });
+    if (!first.ok) expect(first.message).toContain('rpc_timeout');
+    const intent = await db.prepare('SELECT txid, raw_tx, status FROM pay_evm_payout_intents WHERE withdrawal_id = ?')
+      .bind(id).first<{ txid: string; raw_tx: string; status: string }>();
+    expect(intent?.status).toBe('prepared');
+    expect(n.sent).toHaveLength(1);
+
+    // Даже provisional receipt (в том числе status=0) означает «не отправлять
+    // повторно сейчас»: confirmation pass должен дождаться глубины/reorg.
+    const includedRpc = { ...n.rpc, transactionReceipt: async () => ({ status: false, blockNumber: 100 }) } as EvmRpc;
+    const included = await resumeEvmPayoutIntents(db, includedRpc, 'bsc', T0 + 61_000);
+    expect(included).toMatchObject({ checked: 1, rebroadcast: 0, pending: 1 });
+    expect(n.sent).toHaveLength(1);
+
+    // Если receipt пропал из-за reorg, cron снова отправляет только сохранённые
+    // байты — тот же txid и nonce, подпись не вызывается повторно.
+    const recovered = await resumeEvmPayoutIntents(db, n.rpc, 'bsc', T0 + 122_000);
+    expect(recovered).toMatchObject({ checked: 1, rebroadcast: 1, pending: 0 });
+    expect(n.sent).toHaveLength(2);
+    expect(n.sent[1]).toBe(n.sent[0]);
+    expect((await db.prepare('SELECT status FROM pay_evm_payout_intents WHERE withdrawal_id = ?')
+      .bind(id).first<{ status: string }>())?.status).toBe('broadcast');
+    expect((await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?')
+      .bind(id).first<{ status: string; txid: string }>())).toMatchObject({ status: 'broadcasting', txid: intent?.txid });
+  });
+
+  it('две параллельные отправки одной заявки получают одну подпись и одну транзакцию', async () => {
+    const hotWallet = await hot();
+    const db = await freshDb();
+    const id = await reservedWithdrawal(db, 'w-race', 'u-race', 'bsc', 20_000_000);
+    const env = envWith({ PAY_HOT_ADDRESS: hotWallet.address }, db);
+    const n = node({ usdt: { [hotWallet.address]: 100_000_000 }, gas: { [hotWallet.address]: 10n ** 18n }, nonce: 41 });
+    const stub = signer(hotWallet.privateKey);
+    const [a, b] = await Promise.all([1, 2].map((attempt) => sendOneEvmPayout(
+      env, chainSpecFor(env, 'bsc', payFlags(env)), { id, address: RECIPIENT, amountMicro: 20_000_000, attempt },
+      T0 + attempt, payFlags(env), { rpc: n.rpc, signer: stub },
+    )));
+    expect([a, b].filter((r) => r.ok)).toHaveLength(1);
+    expect([a, b].filter((r) => !r.ok && r.code === 'payout_in_progress')).toHaveLength(1);
+    expect(stub.calls).toBe(1);
+    expect(n.sent).toHaveLength(1);
+  });
+
+  it('зависший signing claim истекает до broadcast и освобождает nonce', async () => {
+    const hotWallet = await hot();
+    const db = await freshDb();
+    const id = await reservedWithdrawal(db, 'w-stale', 'u-stale', 'bsc');
+    const claimId = 'old-claim';
+    const nonce = 41;
+    const key = nonceKey(CHAIN_ID, hotWallet.address, nonce);
+    await db.prepare(
+      `INSERT INTO pay_evm_payout_intents
+         (withdrawal_id, attempt, claim_id, chain, chain_id, owner, contract, recipient,
+          amount_micro, reserved_gas_wei, nonce, nonce_key, status, created_at, updated_at)
+       VALUES (?, 1, ?, 'bsc', ?, ?, ?, ?, 10000000, '1', ?, ?, 'signing', ?, ?)`
+    ).bind(id, claimId, CHAIN_ID, hotWallet.address, USDT, RECIPIENT, nonce, key, T0, T0).run();
+    await db.prepare(
+      `INSERT INTO pay_operations (scope, idem_key, request_hash, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).bind(NONCE_SCOPE, key, `payout:${id}:${claimId}`, T0).run();
+
+    const recovered = await resumeEvmPayoutIntents(db, node().rpc, 'bsc', T0 + 5 * 60_000 + 1);
+    expect(recovered.expired).toBe(1);
+    expect(await db.prepare('SELECT withdrawal_id FROM pay_evm_payout_intents WHERE withdrawal_id = ?').bind(id).first()).toBeNull();
+    expect(await db.prepare('SELECT idem_key FROM pay_operations WHERE scope = ? AND idem_key = ?')
+      .bind(NONCE_SCOPE, key).first()).toBeNull();
+    expect((await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind(id).first<{ status: string }>())?.status)
+      .toBe('reserved');
   });
 
   it('занятый nonce = 502 `nonce_busy`, а не `internal`, и заявка цела', async () => {
