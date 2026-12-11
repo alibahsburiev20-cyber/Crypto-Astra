@@ -15,8 +15,8 @@ import { d1From } from '../helpers/d1';
 /**
  * Миграции применяются порядком, как их применяет `wrangler d1 migrations apply`:
  * 0007 создаёт таблицы «как было», 0008 перестраивает `pay_addresses` под
- * колонку `chain`. Сверять код с одной только 0007 было бы неправильно:
- * расхождение «до/после» и есть предмет этой миграции.
+ * колонку `chain`, последующие migrations добавляют сети/выплаты/сборы, а 0013
+ * создаёт durable EVM intents. Сверка всегда выполняется по полному D1-канону.
  */
 const MIGRATION_DIR = '../../migrations/d1/';
 const MIGRATION_0007 = MIGRATION_DIR + '0007_astra_pay.sql';
@@ -25,6 +25,10 @@ const MIGRATIONS = [
   MIGRATION_DIR + '0008_pay_addresses_chain.sql',
   MIGRATION_DIR + '0009_pay_addresses_polygon.sql',
   MIGRATION_DIR + '0010_pay_withdrawals_chain.sql',
+  // Журнал сборов: `pay_sweeps` обязана совпадать с кодом так же, как остальное, —
+  // иначе «рантайм создал то, чего миграция не знает» пройдёт незамеченным.
+  MIGRATION_DIR + '0012_pay_sweeps.sql',
+  MIGRATION_DIR + '0013_evm_send_intents.sql',
 ];
 
 function migrationSql(name: string): string {
@@ -72,12 +76,11 @@ function columns(db: DatabaseSync, table: string): string[] {
 const T0 = 1_700_000_000_000;
 
 describe('схема pay_*', () => {
-  it('миграция создаёт ровно 15 таблиц', () => {
+  it('миграции создают полный набор таблиц', () => {
     const db = fromMigration();
     expect(tables(db)).toEqual([...PAY_TABLES].sort());
-    // 3 — это «у адреса есть сеть» (`pay_addresses.chain`), «эта сеть — Polygon»
-    // (0009) и «у заявки на выплату своя сеть» (0010).
-    expect(PAY_SCHEMA_VERSION).toBe(3);
+    // v4 добавляет durable EVM payout/sweep intents и соответствует 0013.
+    expect(PAY_SCHEMA_VERSION).toBe(4);
   });
 
   it('код и миграция не расходятся по колонкам', () => {

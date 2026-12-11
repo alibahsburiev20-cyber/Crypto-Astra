@@ -37,6 +37,32 @@ export const BLOCKS_PER_PASS = 1_000;
 export const MAX_ADDRESSES_PER_PASS = 500;
 
 /**
+ * Сколько окон по `BLOCKS_PER_PASS` блоков просматриваем за один проход, если
+ * сильно отстали. Один проход = до 4 000 блоков: BNB генерирует по 0,75 с на
+ * блок (≈115 000 блоков в сутки), и окно в 1 000 блоков на 24 прохода — это
+ * «сканер всегда отстаёт на сутки», а не «догонит».
+ */
+export const MAX_WINDOWS_PER_PASS = 4;
+
+/**
+ * Потолок запросов к ноде на проход. Он нужнее, чем потолок окон: 500 адресов —
+ * это 21 запрос на окно (OR-тема держит не больше `RECIPIENTS_PER_QUERY`), и
+ * четыре окна подряд означали бы 84 вызова к публичной ноде каждые полчаса.
+ */
+export const MAX_CALLS_PER_PASS = 48;
+
+/** Как раз за это время адрес считается «свежим» и сканируется в каждом проходе. */
+export const HOT_ADDRESS_MS = 48 * 60 * 60 * 1000;
+
+/** Сколько раз сузить окно, если нода ответила «слишком много логов». */
+const MAX_NARROWINGS = 3;
+/** Уже уже этого окна дробить бессмысленно. */
+const MIN_WINDOW_BLOCKS = 32;
+
+/** Сколько зачислений делаем за проход (24 прохода в сутки). */
+export const APPLY_PER_PASS = 250;
+
+/**
  * Ровно то, что нужно сканеру. Отдельный тип, а не весь клиент: так тесты
  * подменяют сеть двумя методами, а боевой код получает `createEvmRpc(...)`.
  */
@@ -63,6 +89,10 @@ export interface EvmScanResult {
   stored: number;
   duplicates: number;
   rejected: number;
+  /** Сколько окон по блокам реально просмотрели (1 = догнали по одному окну). */
+  windows: number;
+  /** Сколько раз пришлось сужать окно из-за «too_many_logs». */
+  narrowed: number;
   error: string | null;
 }
 
@@ -90,7 +120,8 @@ export async function scanEvmBlocks(
   now: number,
 ): Promise<EvmScanResult> {
   const empty: EvmScanResult = {
-    fromBlock: 0, toBlock: 0, head: 0, fetched: 0, stored: 0, duplicates: 0, rejected: 0, error: null,
+    fromBlock: 0, toBlock: 0, head: 0, fetched: 0, stored: 0, duplicates: 0, rejected: 0,
+    windows: 0, narrowed: 0, error: null,
   };
   const addresses = (deps.addresses ?? []).map((a) => String(a).toLowerCase()).filter(Boolean);
   if (!deps.contract || !addresses.length) return empty;
@@ -106,33 +137,80 @@ export async function scanEvmBlocks(
   const start = await readCursor(db, deps.chain || CURSOR_KEY, deps.contract);
   if (safeHead <= start) return { ...empty, head, fromBlock: start, toBlock: start };
 
-  const from = start + 1;
-  const to = Math.min(safeHead, from + (deps.blocksPerPass ?? BLOCKS_PER_PASS) - 1);
-  const report: EvmScanResult = { fromBlock: from, toBlock: to, head, fetched: 0, stored: 0, duplicates: 0, rejected: 0, error: null };
-  // Тема получателей: `null` во второй позиции означал бы «все», то есть
-  // сканировать всю сеть. Перечисляем адресов пачками.
-  const topics = addresses.length <= RECIPIENTS_PER_QUERY
-    ? [TRANSFER_TOPIC0, null, addresses.map(addressToTopic)]
-    : null;
+  const blocks = Math.max(1, deps.blocksPerPass ?? BLOCKS_PER_PASS);
+  // Сколько окон потянем, не превращая cron в DDoS по ноде.
+  const slicesPerWindow = Math.ceil(addresses.length / RECIPIENTS_PER_QUERY);
+  const windowBudget = Math.max(1, Math.min(MAX_WINDOWS_PER_PASS, Math.floor(MAX_CALLS_PER_PASS / slicesPerWindow)));
+  const report: EvmScanResult = {
+    fromBlock: start + 1, toBlock: start, head, fetched: 0, stored: 0, duplicates: 0, rejected: 0,
+    windows: 0, narrowed: 0, error: null,
+  };
+  const scanned = new Set<string>();
+  let cursor = start;
 
-  try {
-    let logs: unknown[];
-    if (topics) {
-      logs = await deps.rpc.logs({ fromBlock: from, toBlock: to, address: deps.contract, topics });
-    } else {
+  for (let window = 0; window < windowBudget; window += 1) {
+    const from = cursor + 1;
+    if (from > safeHead) break;
+    let to = Math.min(safeHead, from + blocks - 1);
+    report.fromBlock = report.fromBlock || from;
+
+    // Тема получателей: `null` во второй позиции означал бы «все», то есть
+    // сканировать всю сеть. Перечисляем адресов пачками.
+    const singleTopic = addresses.length <= RECIPIENTS_PER_QUERY
+      ? [TRANSFER_TOPIC0, null, addresses.map(addressToTopic)]
+      : null;
+    const fetchWindow = async (fromBlock: number, toBlock: number) => {
+      if (singleTopic) {
+        return deps.rpc.logs({ fromBlock, toBlock, address: deps.contract, topics: singleTopic });
+      }
+      const acc: EvmLog[] = [];
       // Много адресов: режем на пачки. Да, дороже, но корректность не обсуждается.
-      logs = [];
       for (let i = 0; i < addresses.length; i += RECIPIENTS_PER_QUERY) {
         const slice = addresses.slice(i, i + RECIPIENTS_PER_QUERY).map(addressToTopic);
         const part = await deps.rpc.logs({
-          fromBlock: from, toBlock: to, address: deps.contract, topics: [TRANSFER_TOPIC0, null, slice],
+          fromBlock, toBlock, address: deps.contract, topics: [TRANSFER_TOPIC0, null, slice],
         });
-        logs.push(...part);
+        acc.push(...part);
       }
-    }
-    report.fetched = logs.length;
+      return acc;
+    };
 
+    let logs: EvmLog[];
+    // Бюджет сужений — на ОКНО, не на проход: иначе второе окно не получило бы
+    // шанса вообще, и сканер встал бы на нём.
+    let narrowings = 0;
+    try {
+      // Нода отвечает `too_many_logs` на плотное окно. Раньше это значило «курсор
+      // стоит, следующий проход попробует то же самое» — то есть вечный ступор на
+      // одном и том же блоке. Дробим окно: половину просмотрели, туда и двинули
+      // курсор, остаток догонит следующим проходом.
+      for (;;) {
+        try {
+          logs = await fetchWindow(from, to);
+          break;
+        } catch (e) {
+          const message = e instanceof Error ? e.message : String(e);
+          const dense = /too_many_logs|too many|log limit|range/i.test(message);
+          if (!dense || narrowings >= MAX_NARROWINGS || to - from < MIN_WINDOW_BLOCKS * 2) throw e;
+          to = from + Math.max(MIN_WINDOW_BLOCKS, Math.floor((to - from) / 2));
+          narrowings += 1;
+          report.narrowed += 1;
+        }
+      }
+    } catch (e) {
+      // Окно не помечается пройденным: на следующем проходе доберём те же блоки.
+      return {
+        ...report,
+        fromBlock: from, toBlock: to,
+        error: `logs:${e instanceof Error ? e.message : String(e)}`,
+      };
+    }
+
+    report.windows += 1;
+    report.toBlock = to;
+    report.fetched += logs.length;
     const wanted = new Set(addresses);
+
     for (const raw of logs) {
       let transfer;
       try {
@@ -162,13 +240,47 @@ export async function scanEvmBlocks(
       if (changes) report.stored += 1;
       else report.duplicates += 1;
     }
-  } catch (e) {
-    // Окно не помечается пройденным: на следующем проходе доберём те же блоки.
-    return { ...report, error: `logs:${e instanceof Error ? e.message : String(e)}` };
+
+    cursor = to;
+    // Курсор двигаем после КАЖДОГО окна: падение процесса на третьем окне не
+    // должно отбрасывать сканер к началу суточного отставания.
+    await writeCursor(db, deps.chain || CURSOR_KEY, deps.contract, to, now);
+    for (const address of addresses) scanned.add(address);
   }
 
-  await writeCursor(db, deps.chain || CURSOR_KEY, deps.contract, to, now);
+  // Отметка «смотрели» нужна ротации: без неё `bscActiveAddresses` отдаёт
+  // «500 самых старых адресов навсегда», а 501-й адрес не сканируется никогда
+  // (пополнение на нём находится, только когда игрок напишет в поддержку).
+  if (scanned.size) await markEvmScanned(db, deps.chain || CURSOR_KEY, [...scanned], now);
+
   return report;
+}
+
+/**
+ * Пометить адреса просмотренными, чтобы следующий проход взял другие.
+ *
+ * Пишем `last_scanned_ts` безусловно: смысл колонки — «когда этот адрес смотрели
+ * в последний раз», а не «до какого блока мы дошли» (блок-курсор общий на цепь).
+ * Параметры режем по 90 за запрос: у D1 потолок — 100 bind-аргументов на
+ * выражение, и запрос на 500 адресов падал бы ошибкой, а не сканером.
+ */
+export async function markEvmScanned(
+  db: D1Database,
+  chain: string,
+  addresses: readonly string[],
+  now: number,
+): Promise<number> {
+  let updated = 0;
+  const list = addresses.map((a) => String(a).toLowerCase()).filter(Boolean);
+  for (let i = 0; i < list.length; i += 90) {
+    const slice = list.slice(i, i + 90);
+    const marks = slice.map(() => '?').join(', ');
+    const res = await db.prepare(
+      `UPDATE pay_addresses SET last_scanned_ts = ? WHERE chain = ? AND active = 1 AND address IN (${marks})`,
+    ).bind(now, chain, ...slice).run();
+    updated += Number((res as { meta?: { changes?: number } }).meta?.changes ?? 0);
+  }
+  return updated;
 }
 
 /**
@@ -183,14 +295,25 @@ export async function scanEvmBlocks(
  * Отдаём в нижнем регистре: `transferFromLog` возвращает адрес получателя именно
  * так, и сравнение должно быть посимвольным.
  */
+/**
+ * Свежевыданные адреса идут впереди всех: платит обычно тот, кто только что
+ * получил адрес и открыл витрину, а «подожди, пока до тебя дойдёт очередь
+ * ротации» — это «деньги придут через сутки».
+ */
 export async function bscActiveAddresses(
   db: D1Database,
   limit = MAX_ADDRESSES_PER_PASS,
   chain: PayChain = CURSOR_KEY,
+  now = Date.now(),
+  hotWindowMs = HOT_ADDRESS_MS,
 ): Promise<string[]> {
+  const hotFrom = Math.max(0, now - Math.max(0, hotWindowMs));
   const { results } = await db.prepare(
-    'SELECT address FROM pay_addresses WHERE active = 1 AND chain = ? ORDER BY last_scanned_ts, created_at LIMIT ?',
-  ).bind(chain, Math.max(1, Math.min(MAX_ADDRESSES_PER_PASS, limit))).all<{ address: string }>();
+    `SELECT address FROM pay_addresses
+      WHERE active = 1 AND chain = ?
+      ORDER BY (CASE WHEN created_at >= ? THEN 0 ELSE 1 END), last_scanned_ts, created_at
+      LIMIT ?`,
+  ).bind(chain, hotFrom, Math.max(1, Math.min(MAX_ADDRESSES_PER_PASS * 4, limit))).all<{ address: string }>();
   return (results ?? [])
     .map((row) => String(row.address).toLowerCase())
     .filter((address) => /^0x[0-9a-f]{40}$/.test(address));

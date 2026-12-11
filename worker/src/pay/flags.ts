@@ -36,6 +36,14 @@ export interface PayFlags {
   payouts: boolean;
   /** Консолидация депозитных адресов в казну. */
   sweep: boolean;
+  /**
+   * Автомат денег: `PAY_AUTORUN`. Разрешает cron-проходам двигать деньги без
+   * нажатия кнопки — отправку очереди выплат и выполнение сбора по ночному
+   * cronу. По умолчанию выключен, и выключен он и тогда, когда `PAYOUTS_ENABLED`
+   * уже включён: «разрешил выплаты» и «разрешил им уходить самим» — два
+   * разных решения, и второе стоит дороже.
+   */
+  autorun: boolean;
   /** Создавать таблицы `pay_*`, даже когда деньги выключены (проверка схемы). */
   schemaCheck: boolean;
   network: PayNetwork;
@@ -106,6 +114,7 @@ export function payFlags(env: Env): PayFlags {
     pool: child(env.POOL_ENABLED),
     payouts: child(env.PAYOUTS_ENABLED),
     sweep: child(env.SWEEP_ENABLED),
+    autorun: child(env.PAY_AUTORUN),
     schemaCheck: isOn(env.PAY_SCHEMA_CHECK),
     network: payNetwork(env),
     chain: chain.chain,

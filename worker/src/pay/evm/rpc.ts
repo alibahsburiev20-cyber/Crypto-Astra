@@ -346,12 +346,27 @@ export function createEvmRpc(opts: EvmRpcOptions) {
       const row = await request<unknown>('eth_getTransactionReceipt', [value]);
       if (row === null) return null;
       const rec = asRecord(row);
+      const reportedHash = String(rec.transactionHash ?? '').trim().toLowerCase();
+      let receiptTxid: string;
+      try {
+        receiptTxid = hashField(reportedHash);
+      } catch {
+        throw new EvmRpcError('bad_receipt_txid');
+      }
+      if (receiptTxid !== value.slice(2)) throw new EvmRpcError('receipt_txid_mismatch');
+      // A missing or malformed status must not be coerced to `false`: callers
+      // treat false as a proven on-chain revert and may refund a reserved payout.
+      const status = String(rec.status ?? '').trim().toLowerCase();
+      if (!/^0x[0-9a-f]{1,32}$/.test(status)) throw new EvmRpcError('bad_receipt_status');
+      const statusValue = BigInt(status);
+      if (statusValue !== 0n && statusValue !== 1n) throw new EvmRpcError('bad_receipt_status');
+      if (rec.blockNumber === undefined || rec.blockNumber === null) throw new EvmRpcError('bad_receipt_block');
       const logsRaw = Array.isArray(rec.logs) ? rec.logs : [];
       return {
         transactionHash: value.slice(2),
-        blockNumber: rec.blockNumber === undefined ? null : hexToNumber(rec.blockNumber),
-        // `0x1` успех, `0x0` реверт; отсутствия поля быть не должно — это не «успех».
-        status: String(rec.status ?? '') === '0x1',
+        blockNumber: hexToNumber(rec.blockNumber),
+        // Only explicit status 0 is a revert; missing/unknown values fail closed.
+        status: statusValue === 1n,
         gasUsed: hexToNumber(rec.gasUsed ?? '0x0'),
         logs: logsRaw.map(parseLog),
       };

@@ -22,24 +22,37 @@ import type { EvmRpc } from './rpc';
 /** Scope замка в `pay_operations`. */
 export const NONCE_SCOPE = 'evm_nonce';
 
-/** Сколько заявок за один проход сверяем: cron не должен выставлять очередь в RPC. */
-export const PAYOUT_VERIFY_LIMIT = 20;
+/**
+ * Сколько заявок за один проход сверяем.
+ *
+ * 20 было закладывалось, пока «проход» означал нажатие кнопки оператором. Когда
+ * сверку делает cron (24 раза в сутки), 20 = 480 подтверждений в сутки и очередь
+ * из «sent, но не подтверждено» растёт быстрее, чем разбирается — заявка висит с
+ * уже списанными деньгами не час, а сутки. 100 за проход — это 2 400 в сутки, и
+ * это всё ещё не «сколько есть»: RPC на каждое подтверждение отдельный.
+ */
+export const PAYOUT_VERIFY_LIMIT = 100;
 
 export function nonceKey(chainId: number, owner: string, nonce: number): string {
   return `${chainId}:${owner.toLowerCase()}:${nonce}`;
 }
 
-async function claim(db: D1Database, key: string, now: number): Promise<boolean> {
+async function claim(db: D1Database, key: string, now: number, reference = ''): Promise<boolean> {
   const res = await db.prepare(
     `INSERT INTO pay_operations (scope, idem_key, user_id, request_hash, response, created_at)
-     VALUES (?, ?, NULL, '', '', ?) ON CONFLICT (scope, idem_key) DO NOTHING`,
-  ).bind(NONCE_SCOPE, key, now).run();
+     VALUES (?, ?, NULL, ?, '', ?) ON CONFLICT (scope, idem_key) DO NOTHING`,
+  ).bind(NONCE_SCOPE, key, reference, now).run();
   return Number((res as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0;
 }
 
-export async function releaseNonce(db: D1Database, key: string): Promise<void> {
-  await db.prepare('DELETE FROM pay_operations WHERE scope = ? AND idem_key = ?')
-    .bind(NONCE_SCOPE, key).run().catch(() => null);
+export async function releaseNonce(db: D1Database, key: string, reference?: string): Promise<void> {
+  // A nonce key can be reused after an expired claim. Guard cleanup with the
+  // claim's request_hash so a late worker cannot release a newer owner's lock.
+  const statement = reference === undefined
+    ? db.prepare('DELETE FROM pay_operations WHERE scope = ? AND idem_key = ?').bind(NONCE_SCOPE, key)
+    : db.prepare('DELETE FROM pay_operations WHERE scope = ? AND idem_key = ? AND request_hash = ?')
+      .bind(NONCE_SCOPE, key, reference);
+  await statement.run().catch(() => null);
 }
 
 export interface NonceReservation {
@@ -59,11 +72,12 @@ export async function reserveNonce(
   owner: string,
   now: number,
   attempts = 3,
+  reference = '',
 ): Promise<NonceReservation> {
   let nonce = await rpc.transactionCount(owner, 'pending');
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const key = nonceKey(chainId, owner, nonce);
-    if (await claim(db, key, now)) return { nonce, key };
+    if (await claim(db, key, now, reference)) return { nonce, key };
     nonce += 1;
   }
   throw new Error('nonce_busy');
@@ -102,23 +116,34 @@ export async function verifyPayout(input: VerifyInput): Promise<VerifyResult> {
   // Квитанции нет — транзакция может лежать в мемпуле. Ждём: возврат денег по
   // «мы её пока не видим» означал бы «игрок получил дважды».
   if (!receipt) return 'pending';
+  const head = await input.rpc.blockNumber();
+  const block = receipt.blockNumber ?? head;
+  const confirmations = head - block + 1;
+  // Успех и revert одинаково ждут нужную глубину: мелкий reorg не должен
+  // превратить временную квитанцию status=0 в возврат игроку, пока та же выплата
+  // ещё может быть включена в canonical chain.
+  if (confirmations < input.confirmations) return 'pending';
   if (!receipt.status) {
-    await failWithdrawal(input.db, row.id, 'reverted', now);
-    // Реверт — не «ошибка отправки»: сеть видела транзакцию и откатила её. Попытку
-    // закрываем здесь, иначе в `pay_payouts` она навсегда останется `broadcast`,
-    // и админ будет гадать, пытался кто-то ещё или нет.
+    await failWithdrawal(input.db, row.id, 'reverted', now, { networkReverted: true });
+    await input.db.prepare(
+      `UPDATE pay_evm_payout_intents SET status = 'reverted', raw_tx = '', error = 'reverted', updated_at = ?
+        WHERE withdrawal_id = ? AND status IN ('prepared', 'broadcast')`,
+    ).bind(now, row.id).run().catch(() => null);
+    // Реверт — не «ошибка отправки»: только достаточно подтверждённая квитанция
+    // разрешает закрыть попытку и вернуть резерв.
     await input.db.prepare(
       `UPDATE pay_payouts SET result = 'reverted', error = 'reverted', solidified_at = ?
-        WHERE withdrawal_id = ? AND result = 'broadcast'`,
+        WHERE withdrawal_id = ? AND result IN ('prepared', 'broadcast')`,
     ).bind(now, row.id).run();
     return 'reverted';
   }
-  const head = await input.rpc.blockNumber();
-  const block = receipt.blockNumber ?? head;
-  if (head - block + 1 < input.confirmations) return 'pending';
 
   if (row.status === 'broadcasting') await markSent(input.db, row.id, txid, now);
   await confirmWithdrawal(input.db, row.id, now);
+  await input.db.prepare(
+    `UPDATE pay_evm_payout_intents SET status = 'confirmed', raw_tx = '', error = '', updated_at = ?
+      WHERE withdrawal_id = ? AND status IN ('prepared', 'broadcast')`,
+  ).bind(now, row.id).run().catch(() => null);
   return 'confirmed';
 }
 

@@ -53,7 +53,7 @@ export const TRANSITIONS: Record<WithdrawalStatus, WithdrawalStatus[]> = {
   approved: ['reserved', 'manual', 'failed'],
   reserved: ['broadcasting', 'manual', 'failed'],
   broadcasting: ['sent', 'manual', 'failed'],
-  sent: ['confirmed', 'manual'],
+  sent: ['confirmed', 'manual', 'failed'],
   confirmed: [],
   failed: [],
   manual: ['approved', 'failed'],
@@ -253,6 +253,11 @@ async function load(db: D1Database, id: string): Promise<WithdrawalRow> {
   return normalize(row);
 }
 
+/** Загрузить заявку для финализации durable EVM-отправки. */
+export async function getWithdrawal(db: D1Database, id: string): Promise<WithdrawalRow> {
+  return load(db, id);
+}
+
 /** Админ подтвердил заявку. Деньги пока не двигаются. */
 export async function approveWithdrawal(db: D1Database, id: string, now: number): Promise<WithdrawalRow> {
   return transition(db, id, 'requested', 'approved', now);
@@ -320,9 +325,24 @@ export async function markSent(db: D1Database, id: string, txid: string, now: nu
 export async function confirmWithdrawal(db: D1Database, id: string, now: number): Promise<WithdrawalRow> {
   const current = await load(db, id);
   if (current.status !== 'sent') throw new PayoutError('status_changed');
-  await db.prepare('UPDATE pay_payouts SET solidified_at = ?, result = ? WHERE withdrawal_id = ?')
-    .bind(now, 'confirmed', id).run();
-  return transition(db, id, 'sent', 'confirmed', now);
+
+  // The withdrawal transition and attempt result must commit together. Updating
+  // pay_payouts first let a racing final-revert verifier win the status CAS and
+  // refund the reserve, only for this stale success path to overwrite its result.
+  const result = await db.batch([
+    db.prepare(
+      `UPDATE pay_withdrawals SET status = 'confirmed', decided_at = ?
+        WHERE id = ? AND status = 'sent'`,
+    ).bind(now, id),
+    db.prepare(
+      `UPDATE pay_payouts SET solidified_at = ?, result = 'confirmed'
+        WHERE withdrawal_id = ? AND result IN ('prepared', 'broadcast')
+          AND EXISTS (SELECT 1 FROM pay_withdrawals WHERE id = ? AND status = 'confirmed')`,
+    ).bind(now, id, id),
+  ]);
+  const changes = Number((result[0] as { meta?: { changes?: number } } | null)?.meta?.changes ?? 0);
+  if (changes !== 1) throw new PayoutError('status_changed');
+  return load(db, id);
 }
 
 /**
@@ -334,12 +354,32 @@ export async function failWithdrawal(
   id: string,
   reason: string,
   now: number,
+  options: { networkReverted?: boolean } = {},
 ): Promise<WithdrawalRow> {
   const current = await load(db, id);
-  if (!TRANSITIONS[current.status].includes('failed')) throw new PayoutError('bad_transition');
+  const verifiedEvmRevert = options.networkReverted === true && current.chain !== 'tron'
+    && (current.status === 'broadcasting' || current.status === 'sent') && Boolean(current.txid);
+  if (!TRANSITIONS[current.status].includes('failed') && !verifiedEvmRevert) {
+    throw new PayoutError('bad_transition');
+  }
+
+  // A pending/broadcasting transaction must never be refunded based on an absent
+  // RPC response or an operator guess. Only verifyPayout passes
+  // `networkReverted:true`, and only after a final-depth EVM status=0 receipt.
+  // The same fail-closed rule applies to TRON txids, whose confirmation path is
+  // intentionally separate and is not allowed to imply that a timeout is a fail.
+  if (!verifiedEvmRevert) {
+    const intent = current.chain === 'tron' ? null : await db.prepare(
+      'SELECT status FROM pay_evm_payout_intents WHERE withdrawal_id = ?',
+    ).bind(id).first<{ status: string }>().catch(() => null);
+    const activeIntent = Boolean(intent && intent.status !== 'confirmed' && intent.status !== 'reverted');
+    if (current.status === 'broadcasting' || current.status === 'sent' || current.txid || activeIntent) {
+      throw new PayoutError('broadcast_pending');
+    }
+  }
 
   const failed = await transition(db, id, current.status, 'failed', now);
-  if (current.status === 'reserved' || current.status === 'broadcasting') {
+  if (current.status === 'reserved' || current.status === 'broadcasting' || current.status === 'sent') {
     // Возврат — отдельная запись с обратным знаком; ключ уникален, поэтому
     // повторный отказ не вернёт деньги дважды.
     await appendPayLedger(db, {

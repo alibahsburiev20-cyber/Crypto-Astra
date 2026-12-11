@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import { payBalanceMicro } from '../../src/pay/ledger';
+import { confirmWithdrawal, failWithdrawal } from '../../src/pay/payouts';
 import {
   NONCE_SCOPE, applyEvmPayoutConfirmations, nonceKey, releaseNonce,
   reserveNonce, verifyPayout,
@@ -95,6 +96,23 @@ describe('замок на nonce (EVM)', () => {
     expect(Number(rows)).toBe(1);
   });
 
+  it('поздний cleanup старого claim не снимает nonce, уже принадлежащий новому claim', async () => {
+    const db = await freshDb();
+    const key = nonceKey(56, OWNER, 12);
+    const oldReference = 'payout:wd-old:claim-old';
+    const nextReference = 'payout:wd-new:claim-new';
+    await db.prepare(
+      `INSERT INTO pay_operations (scope, idem_key, request_hash, created_at)
+       VALUES (?, ?, ?, ?)`,
+    ).bind(NONCE_SCOPE, key, nextReference, T0).run();
+
+    // Имитируем тот же ключ после освобождения/повторного захвата другим claim.
+    // Запоздалый таймаут старого isolate обязан быть no-op.
+    await releaseNonce(db, key, oldReference);
+    expect(await db.prepare('SELECT request_hash FROM pay_operations WHERE scope = ? AND idem_key = ?')
+      .bind(NONCE_SCOPE, key).first<{ request_hash: string }>()).toEqual({ request_hash: nextReference });
+  });
+
   it('три занятых номера подряд — это `nonce_busy`, а не «подпишем четвёртый»', async () => {
     const db = await freshDb();
     // Забиты 7, 8, 9.
@@ -131,7 +149,7 @@ describe('подтверждение выплаты по квитанции', ()
 
     // Форма — как её отдаёт `rpc.transactionReceipt`: status уже boolean, номера
     // уже числа. Подделывать «сырой ответ ноды» здесь значит тестировать не то.
-    const { rpc } = node({ receipt: { status: false, blockNumber: 100, gasUsed: 60000 } });
+    const { rpc } = node({ receipt: { status: false, blockNumber: 80, gasUsed: 60000 } });
     expect(await verifyPayout({ db, rpc: rpc as never, confirmations: 15, withdrawalId: 'wd_1', now: T0 })).toBe('reverted');
     expect(await payBalanceMicro(db, 'u1')).toBe(0);
 
@@ -142,6 +160,62 @@ describe('подтверждение выплаты по квитанции', ()
     // Повторная сверка не должна вернуть деньги второй раз.
     expect(await verifyPayout({ db, rpc: rpc as never, confirmations: 15, withdrawalId: 'wd_1', now: T0 })).toBe('skipped');
     expect(await payBalanceMicro(db, 'u1')).toBe(0);
+  });
+
+  it('shallow revert ждёт глубину подтверждений и не возвращает резерв раньше времени', async () => {
+    const db = await freshDb();
+    await insertWithdrawal(db, 'wd_shallow_revert', 'broadcasting');
+    await db.prepare(
+      `INSERT INTO pay_ledger (id, user_id, delta, reason, source_ref, idem_key, created_at)
+       VALUES ('lg_shallow_revert', 'u1', -5000000, 'payout', 'wd_shallow_revert', 'wdres:wd_shallow_revert', ?)`,
+    ).bind(T0).run();
+    // An RPC timeout may leave the attempt `prepared` even though the network
+    // later exposes a final revert receipt.
+    await db.prepare(
+      `INSERT INTO pay_payouts (id, withdrawal_id, attempt, txid, signed_at, result)
+       VALUES ('po_shallow_revert', 'wd_shallow_revert', 1, ?, ?, 'prepared')`,
+    ).bind(TXID, T0).run();
+    expect(await payBalanceMicro(db, 'u1')).toBe(-5_000_000);
+
+    const shallow = node({ head: 100, receipt: { status: false, blockNumber: 100, gasUsed: 60000 } });
+    expect(await verifyPayout({ db, rpc: shallow.rpc as never, confirmations: 15, withdrawalId: 'wd_shallow_revert', now: T0 }))
+      .toBe('pending');
+    expect(await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind('wd_shallow_revert').first<string>('status'))
+      .toBe('broadcasting');
+    expect(await payBalanceMicro(db, 'u1')).toBe(-5_000_000);
+
+    const finalized = node({ head: 114, receipt: { status: false, blockNumber: 100, gasUsed: 60000 } });
+    expect(await verifyPayout({ db, rpc: finalized.rpc as never, confirmations: 15, withdrawalId: 'wd_shallow_revert', now: T0 + 1 }))
+      .toBe('reverted');
+    expect(await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind('wd_shallow_revert').first<string>('status'))
+      .toBe('failed');
+    expect((await db.prepare('SELECT result FROM pay_payouts WHERE withdrawal_id = ?').bind('wd_shallow_revert')
+      .first<string>('result'))).toBe('reverted');
+    expect(await payBalanceMicro(db, 'u1')).toBe(0);
+  });
+
+  it('повреждённая квитанция не считается revert и не возвращает резерв', async () => {
+    const db = await freshDb();
+    await insertWithdrawal(db, 'wd_bad_receipt', 'broadcasting');
+    await db.prepare(
+      `INSERT INTO pay_ledger (id, user_id, delta, reason, source_ref, idem_key, created_at)
+       VALUES ('lg_bad_receipt', 'u1', -5000000, 'payout', 'wd_bad_receipt', 'wdres:wd_bad_receipt', ?)`,
+    ).bind(T0).run();
+    await db.prepare(
+      `INSERT INTO pay_payouts (id, withdrawal_id, attempt, txid, signed_at, result)
+       VALUES ('po_bad_receipt', 'wd_bad_receipt', 1, ?, ?, 'prepared')`,
+    ).bind(TXID, T0).run();
+    const rpc = {
+      transactionReceipt: async () => { throw new Error('bad_receipt_status'); },
+      blockNumber: async () => 100,
+    } as never;
+
+    expect(await verifyPayout({ db, rpc, confirmations: 1, withdrawalId: 'wd_bad_receipt', now: T0 })).toBe('pending');
+    expect(await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind('wd_bad_receipt').first<string>('status'))
+      .toBe('broadcasting');
+    expect((await db.prepare('SELECT result FROM pay_payouts WHERE withdrawal_id = ?').bind('wd_bad_receipt').first<string>('result')))
+      .toBe('prepared');
+    expect(await payBalanceMicro(db, 'u1')).toBe(-5_000_000);
   });
 
   it('мало подтверждений → ещё не `confirmed`', async () => {
@@ -166,6 +240,40 @@ describe('подтверждение выплаты по квитанции', ()
     // `pay_payouts` заполняет маршрут при отправке; здесь проверяем, что
     // подтверждение не выдумывает строку, которой нет.
     expect(payout).toBeNull();
+  });
+
+  it('устаревшее успешное подтверждение не перезаписывает результат финального revert', async () => {
+    const db = await freshDb();
+    await insertWithdrawal(db, 'wd_confirm_race', 'sent');
+    await db.prepare(
+      `INSERT INTO pay_ledger (id, user_id, delta, reason, source_ref, idem_key, created_at)
+       VALUES ('lg_confirm_race', 'u1', -5000000, 'payout', 'wd_confirm_race', 'wdres:wd_confirm_race', ?)`,
+    ).bind(T0).run();
+    await db.prepare(
+      `INSERT INTO pay_payouts (id, withdrawal_id, attempt, txid, signed_at, result)
+       VALUES ('po_confirm_race', 'wd_confirm_race', 1, ?, ?, 'prepared')`,
+    ).bind(TXID, T0).run();
+
+    // Simulate a final-revert verifier winning after the success path has read
+    // `sent` but before its confirmation batch executes.
+    const racingDb = {
+      prepare: (sql: string) => db.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        await failWithdrawal(db, 'wd_confirm_race', 'reverted', T0 + 1, { networkReverted: true });
+        await db.prepare(
+          `UPDATE pay_payouts SET result = 'reverted', error = 'reverted'
+            WHERE withdrawal_id = ? AND result IN ('prepared', 'broadcast')`,
+        ).bind('wd_confirm_race').run();
+        return db.batch(statements);
+      },
+    } as unknown as D1Database;
+
+    await expect(confirmWithdrawal(racingDb, 'wd_confirm_race', T0 + 2)).rejects.toThrow(/status_changed/);
+    expect((await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind('wd_confirm_race')
+      .first<string>('status'))).toBe('failed');
+    expect((await db.prepare('SELECT result FROM pay_payouts WHERE withdrawal_id = ?').bind('wd_confirm_race')
+      .first<string>('result'))).toBe('reverted');
+    expect(await payBalanceMicro(db, 'u1')).toBe(0);
   });
 
   it('сверка очереди идёт пачкой и не падает на одной битой заявке', async () => {

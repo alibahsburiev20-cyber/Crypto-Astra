@@ -13,6 +13,24 @@
 --
 -- Старые строки получают метку из формата адреса: `0x…` — EVM (тогда она была
 -- одна, BNB Chain), `T…` — TRON. Угадывать нечем, формат и есть запись.
+-- Это first-run миграция только для legacy-таблицы без колонки `chain`.
+-- После появления chain-aware схемы повторный rebuild по `0x…` мог бы
+-- переписать уже записанную сеть. D1 migrations откатывает неуспешный файл;
+-- guard останавливает его до перестройки, оставляя сверку журнала оператору.
+CREATE TABLE IF NOT EXISTS pay_withdrawals_0010_guard (marker INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS trg_pay_withdrawals_0010_guard
+BEFORE INSERT ON pay_withdrawals_0010_guard
+WHEN EXISTS (
+  SELECT 1 FROM sqlite_master
+   WHERE type = 'table' AND name = 'pay_withdrawals'
+     AND instr(lower(COALESCE(sql, '')), 'chain') > 0
+)
+BEGIN
+  SELECT RAISE(ABORT, '0010 refused: pay_withdrawals already has chain schema; reconcile D1 migration history first');
+END;
+INSERT INTO pay_withdrawals_0010_guard (marker) VALUES (1);
+DROP TRIGGER IF EXISTS trg_pay_withdrawals_0010_guard;
+DROP TABLE IF EXISTS pay_withdrawals_0010_guard;
 
 PRAGMA foreign_keys = OFF;
 

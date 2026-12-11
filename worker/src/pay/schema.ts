@@ -1,4 +1,4 @@
-// Схема Astra Pay Core: 15 таблиц `pay_*`.
+// Схема Astra Pay Core: таблицы `pay_*`.
 //
 // Канон — миграции `worker/migrations/d1/0007_astra_pay.sql` (создаёт) и
 // `0008_pay_addresses_chain.sql` (перестраивает `pay_addresses` под сеть).
@@ -25,10 +25,12 @@
 // (`pay_addresses.chain`): игроки могут иметь по одному адресу на цепь;
 // 3 — сеть вторая (Polygon): `pay_addresses.chain` принимает `polygon` (миграция
 // 0009), и у заявки на выплату есть СВОЯ сеть (`pay_withdrawals.chain`, 0010) —
-// платить надо туда, куда просили, а не туда, что включено сейчас.
-// Версию видно в `/pay/status.json`: по ней оператор определяет, что переезд
-// схемы дошёл до базы, а не только в код.
-export const PAY_SCHEMA_VERSION = 3;
+// платить надо туда, куда просили, а не туда, что включено сейчас. Версия 4
+// добавляет долговечные EVM-отправки: подписанная транзакция фиксируется в D1
+// ДО RPC broadcast, чтобы повторить можно было ровно те же байты, не второй перевод.
+// Версию видно в `/pay/status.json`: по ней оператор определяет, что схема
+// дошла до базы, а не только в код.
+export const PAY_SCHEMA_VERSION = 4;
 
 /** Имена таблиц. Используются в тестах, сверке и админке. */
 export const PAY_TABLES = [
@@ -43,6 +45,9 @@ export const PAY_TABLES = [
   'pay_pool_cycles',
   'pay_withdrawals',
   'pay_payouts',
+  'pay_sweeps',
+  'pay_evm_payout_intents',
+  'pay_evm_sweep_intents',
   'pay_treasury',
   'pay_operations',
   'pay_audit_log',
@@ -268,7 +273,70 @@ export const PAY_STATEMENTS: string[] = [
      error TEXT NOT NULL DEFAULT '',
      UNIQUE (withdrawal_id, attempt))`,
 
-  // 12. Казна: фактический баланс берётся только из блокчейна, не из наших расчётов.
+  // 12. Сбор с депозитных адресов (миграция 0012). Намерение неизменяемо: движется
+  // только `status`, `txid` и отметки — иначе «журнал» становится черновиком.
+  `CREATE TABLE IF NOT EXISTS pay_sweeps (
+     id TEXT PRIMARY KEY,
+     chain TEXT NOT NULL CHECK (chain IN ('bsc', 'polygon')),
+     address TEXT NOT NULL,
+     user_id TEXT,
+     derivation_index INTEGER NOT NULL CHECK (derivation_index >= 0),
+     contract TEXT NOT NULL,
+     destination TEXT NOT NULL,
+     amount_micro INTEGER NOT NULL CHECK (amount_micro > 0),
+     gas_limit INTEGER NOT NULL CHECK (gas_limit > 0),
+     max_fee_wei TEXT NOT NULL DEFAULT '',
+     nonce INTEGER,
+     txid TEXT,
+     status TEXT NOT NULL DEFAULT 'queued'
+       CHECK (status IN ('queued', 'broadcasting', 'sent', 'confirmed', 'failed')),
+     error TEXT NOT NULL DEFAULT '',
+     idem_key TEXT NOT NULL UNIQUE,
+     created_at INTEGER NOT NULL,
+     decided_at INTEGER)`,
+  'CREATE INDEX IF NOT EXISTS idx_pay_sweeps_status ON pay_sweeps (status, created_at)',
+  'CREATE INDEX IF NOT EXISTS idx_pay_sweeps_address ON pay_sweeps (chain, address, created_at)',
+
+  // Долговечные EVM-отправки. `signing` — эксклюзивная заявка/сбор, пока
+  // Signer готовит подпись. Перед первым сетевым запросом `raw_tx` и `txid`
+  // фиксируются здесь; после этого повторы отправляют только те же байты.
+  `CREATE TABLE IF NOT EXISTS pay_evm_payout_intents (
+     withdrawal_id TEXT PRIMARY KEY,
+     attempt INTEGER NOT NULL CHECK (attempt >= 1),
+     claim_id TEXT NOT NULL,
+     chain TEXT NOT NULL CHECK (chain IN ('bsc', 'polygon')),
+     chain_id INTEGER NOT NULL CHECK (chain_id > 0),
+     owner TEXT NOT NULL,
+     contract TEXT NOT NULL,
+     recipient TEXT NOT NULL,
+     amount_micro INTEGER NOT NULL CHECK (amount_micro > 0),
+     reserved_gas_wei TEXT NOT NULL DEFAULT '0',
+     nonce INTEGER,
+     nonce_key TEXT,
+     txid TEXT UNIQUE,
+     raw_tx TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL CHECK (status IN ('signing', 'prepared', 'broadcast', 'confirmed', 'reverted')),
+     error TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL)`,
+  'CREATE INDEX IF NOT EXISTS idx_pay_evm_payout_intents_status ON pay_evm_payout_intents (chain, status, updated_at)',
+  `CREATE TABLE IF NOT EXISTS pay_evm_sweep_intents (
+     sweep_id TEXT PRIMARY KEY,
+     chain TEXT NOT NULL CHECK (chain IN ('bsc', 'polygon')),
+     address TEXT NOT NULL,
+     claim_id TEXT NOT NULL,
+     nonce INTEGER,
+     nonce_key TEXT,
+     txid TEXT UNIQUE,
+     raw_tx TEXT NOT NULL DEFAULT '',
+     status TEXT NOT NULL CHECK (status IN ('signing', 'prepared', 'broadcast')),
+     error TEXT NOT NULL DEFAULT '',
+     created_at INTEGER NOT NULL,
+     updated_at INTEGER NOT NULL,
+     UNIQUE (chain, address))`,
+  'CREATE INDEX IF NOT EXISTS idx_pay_evm_sweep_intents_status ON pay_evm_sweep_intents (chain, status, updated_at)',
+
+  // 12b. Казна: фактический баланс берётся только из блокчейна, не из наших расчётов.
   `CREATE TABLE IF NOT EXISTS pay_treasury (
      id TEXT PRIMARY KEY,
      kind TEXT NOT NULL CHECK (kind IN ('hot', 'cold', 'deposit')),
@@ -310,6 +378,12 @@ export const PAY_TRIGGERS: string[] = [
      BEGIN SELECT RAISE(ABORT, 'pay audit log is append-only'); END`,
   `CREATE TRIGGER IF NOT EXISTS pay_audit_log_no_delete BEFORE DELETE ON pay_audit_log
      BEGIN SELECT RAISE(ABORT, 'pay audit log is append-only'); END`,
+  // Сбор: статусы двигаются, намерение — нет. `UPDATE OF` разрешает править
+  // `status`/`txid`/`decided_at` и запрещает менять сумму, адрес, сеть и получателя.
+  `CREATE TRIGGER IF NOT EXISTS pay_sweeps_intent_immutable
+     BEFORE UPDATE OF chain, address, user_id, derivation_index, contract, destination, amount_micro, idem_key
+     ON pay_sweeps
+     BEGIN SELECT RAISE(ABORT, 'pay_sweeps intent is immutable'); END`,
 ];
 
 // Частичные UNIQUE-индексы: «один открытый счёт» и «один открытый цикл пула».
