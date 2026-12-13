@@ -312,7 +312,7 @@ describe('pay.html в браузерном DOM', () => {
     expect(window.document.querySelector('[data-lang="ru"]')?.getAttribute('aria-pressed')).toBe('false');
   });
 
-  it('testnet без USDC-контракта показывает точную причину вместо сырого кода', async () => {
+  it('testnet без USDC-контракта показывает понятную причину вместо сырого кода', async () => {
     const { window } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
       if (url.endsWith('/pay/products.json')) {
@@ -330,8 +330,8 @@ describe('pay.html в браузерном DOM', () => {
     }, 'ru');
     await tick();
     const note = window.document.querySelector('[data-pay="deposit-note"]')?.textContent ?? '';
-    expect(note).toContain('Polygon Amoy');
-    expect(note).toContain('PAY_USDC_CONTRACT_POL');
+    expect(note).toContain('Для Polygon');
+    expect(note).toContain('не задан тестовый контракт USDC');
     expect(note).not.toContain('polygon_usdc_contract_missing');
   });
 
