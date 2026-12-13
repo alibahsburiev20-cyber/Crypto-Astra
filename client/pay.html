@@ -3,13 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>Astra Pay — баланс USDT и магазин косметики</title>
-  <meta name="description" content="Магазин косметики Crypto Astra: корпуса, значки и разовые услуги за USDT TRC-20. Только внешний вид — без влияния на игру. Реальные выплаты выключены.">
+  <meta name="robots" content="noindex">
+  <title>Astra Pay — USD-баланс и магазин косметики</title>
+  <meta name="description" content="Магазин косметики Crypto Astra: пополнение USDC, корпуса, значки и разовые услуги. Только внешний вид — без влияния на игру. Реальные выплаты выключены.">
   <link rel="icon" type="image/png" href="/icons/currency/astra.png">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/pay.css">
 </head>
-<body class="pool-page">
+<body class="pool-page" data-pay-page>
   <div class="stars" aria-hidden="true"></div>
 
   <header class="brandbar">
@@ -53,14 +54,32 @@
 
     <section class="pay-section" aria-labelledby="pay-deposit-title">
       <h3 id="pay-deposit-title" data-i18n="deposit.title">Пополнить баланс</h3>
-      <p class="pay-muted" data-i18n="deposit.lead">Пополнение идёт переводом USDT (TRC-20) на личный адрес игрока. Адрес выдаётся один раз и не меняется: по нему сервер узнаёт, чей это перевод. Другая сеть или монета не дойдут.</p>
+      <p class="pay-muted" data-i18n="deposit.lead">Пополнение — перевод USDC на личный адрес игрока. Адрес выдаётся один раз на сеть и не меняется: по нему сервер узнаёт, чей это перевод. Перед отправкой проверьте сеть и контракт под адресом: другой токен или сеть не будут зачислены.</p>
+      <div class="pay-method" data-pay="method" aria-label="Валюта и сеть пополнения" hidden>
+        <span class="pay-method-token">
+          <img src="/icons/currency/usdc.png" alt="" width="28" height="28">
+          <b data-pay="asset">USDC</b>
+        </span>
+        <span class="pay-method-arrow" aria-hidden="true">в сети</span>
+        <span class="pay-method-network" data-pay="method-network">Сеть загружается…</span>
+      </div>
+      <div class="pay-chains" data-pay="chains" role="group" aria-label="Сеть USDC" hidden></div>
       <div class="pay-deposit">
         <p class="pay-address" data-pay="address" data-i18n="deposit.address">Войдите в игру, чтобы получить адрес.</p>
         <div class="pay-actions">
           <button type="button" class="cta cta-small" data-pay="address-btn" data-i18n="deposit.get">Получить адрес</button>
           <button type="button" class="ghost" data-pay="copy-btn" data-i18n="deposit.copy" hidden>Скопировать</button>
         </div>
-        <p class="pay-muted" data-pay="deposit-note" data-i18n="deposit.note">Сеть: TRON (TRC-20). Зачисление — после подтверждения сети.</p>
+        <div class="pay-qr" data-pay="qr-box" hidden>
+          <img data-pay="qr" alt="" width="184" height="184" decoding="async">
+          <div class="pay-qr-side">
+            <p class="pay-muted" data-i18n="deposit.qrHint">Наведите камеру кошелька на код: в нём только ваш адрес.</p>
+            <a class="ghost pay-qr-link" data-pay="explorer" href="#" rel="noopener noreferrer" target="_blank" hidden data-i18n="deposit.explorer">
+              Проверить адрес в эксплорере
+            </a>
+          </div>
+        </div>
+        <p class="pay-muted" data-pay="deposit-note" data-i18n="deposit.note">Сеть и токен — под адресом.</p>
       </div>
     </section>
 
@@ -94,9 +113,9 @@
     <section class="pay-section pay-rules" aria-labelledby="pay-rules-title">
       <h3 id="pay-rules-title" data-i18n="rules.title">Честно о деньгах</h3>
       <ul>
-        <li><b>Это не инвестиция.</b> USDT на балансе — предоплата за косметику, а не вклад и не обещание дохода.</li>
+        <li><b>Это не инвестиция.</b> USD-баланс — предоплата за косметику, а не вклад и не обещание дохода.</li>
         <li><b>ASTRA — не деньги.</b> Это внутриигровая валюта: купить её нельзя, вывести тоже.</li>
-        <li><b>Покупки идут только за счёт баланса.</b> Деньги появляются на балансе из подтверждённых переводов USDT на личный адрес игрока.</li>
+        <li><b>Покупки идут только за счёт баланса.</b> Баланс пополняется подтверждёнными переводами USDC на личный адрес игрока.</li>
         <li><b>Возврата в сеть пока нет.</b> Автоматические выплаты выключены: они включаются после отдельного решения и юридической проверки.</li>
         <li><b>Повтор не спишет дважды.</b> Каждая покупка несёт ключ идемпотентности: двойной клик и обрыв связи не создают вторую покупку.</li>
       </ul>

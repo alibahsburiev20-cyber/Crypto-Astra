@@ -86,25 +86,29 @@ describe('GET /pay/status.json', () => {
     const body = await res.json() as Record<string, unknown>;
     expect(body.ok).toBe(true);
     expect(body.network).toBe('nile');
-    expect(body.asset).toBe('USDT');
-    expect(body.decimals).toBe(6);
+    expect(body.asset).toBe('USDC');
+    expect(body.decimals).toBe(18);
     expect(body.schema).toBe('off');
-    expect(body.tables).toBe(14);
-    expect(body.contract).toBe('TXLAQ63Xg1NAzckPwKHvzw7CSEmLMEqcdj');
+    // 20 = `PAY_TABLES.length` после миграций по EVM и поздним TRON-переводам.
+    // Литерал нарочно: новая таблица обязана быть замечена здесь, а не только в логах прода.
+    expect(body.tables).toBe(20);
+    expect(body.contract).toBe('');
     expect((body.flags as Record<string, boolean>).payments).toBe(false);
     // Никаких адресов, ключей и сумм в публичном ответе.
     expect(JSON.stringify(body)).not.toMatch(/private|secret|key|balance/i);
   });
 
-  it('контракт mainnet подставляется по сети', async () => {
+  it('mainnet USDC-контракт BNB Chain закреплён в коде', async () => {
     const res = await payStatus(env({ PAY_NETWORK: 'mainnet' }));
     const body = await res.json() as Record<string, unknown>;
-    expect(body.contract).toBe('TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t');
+    expect(body.asset).toBe('USDC');
+    expect(body.contract).toBe('0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d');
   });
 
-  it('свой контракт переопределяет стандартный', async () => {
-    const res = await payStatus(env({ PAY_USDT_CONTRACT: 'TXYZ' }));
+  it('тестовый USDC-контракт задаётся отдельно для BNB', async () => {
+    const custom = '0x1111111111111111111111111111111111111111';
+    const res = await payStatus(env({ PAY_NETWORK: 'nile', PAY_USDC_CONTRACT_BNB: custom }));
     const body = await res.json() as Record<string, unknown>;
-    expect(body.contract).toBe('TXYZ');
+    expect(body.contract).toBe(custom);
   });
 });

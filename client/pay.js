@@ -9,10 +9,18 @@
 
 import { applyI18n, pickLang, t } from '/i18n.js';
 
-const $ = (selector) => document.querySelector(selector);
-const $all = (selector) => Array.from(document.querySelectorAll(selector));
+let activeRoot = document;
+const $ = (selector) => activeRoot.querySelector(selector);
+const $all = (selector) => Array.from(activeRoot.querySelectorAll(selector));
+const mountedRoots = new WeakSet();
 
 let token = '';
+let tokenProvider = null;
+let apiProvider = null;
+let autoLoadDeposit = true;
+let depositsEnabled = true;
+let payAsset = 'USDC';
+let lastAddressData = null;
 let lang = 'ru';
 
 /** Язык интерфейса: выбор игрока важнее языка браузера. */
@@ -39,17 +47,50 @@ function newKey() {
 }
 
 async function api(path, options = {}) {
+  if (apiProvider) {
+    const result = await apiProvider(path, options);
+    const status = Number(result?.status) || 0;
+    return { status, ok: status >= 200 && status < 300, data: result?.data ?? null };
+  }
   const headers = { ...(options.headers || {}) };
   if (options.body) headers['content-type'] = 'application/json';
-  if (token) headers.Authorization = `Bearer ${token}`;
+  const bearer = currentToken();
+  if (bearer) headers.Authorization = `Bearer ${bearer}`;
   const res = await fetch(path, { credentials: 'include', ...options, headers });
   let data = null;
   try { data = await res.json(); } catch { data = null; }
   return { status: res.status, ok: res.ok, data };
 }
 
+function currentToken() {
+  return tokenProvider ? String(tokenProvider() || '') : token;
+}
+
+/**
+ * Сеть пополнения. `''` — «та, что настроена на сервере»; выбор игрока живёт в
+ * памяти страницы и НЕ пишется в localStorage: адрес одной сети выдаётся навсегда,
+ * и «вчера нажал Polygon» не должно тихо менять цифры на экране сегодня.
+ *
+ * Зачем вообще переключатель: `0x…`-адрес выглядит одинаково в BNB Chain и в
+ * Polygon, поэтому «адрес на все сети» был бы обещанием, которое мы не можем
+ * выполнить, — игрок отправил бы USDC не в ту сеть и мы бы его не нашли.
+ */
+let payChain = '';
+let payActiveChain = '';
+let payActiveNetworkLabel = '';
+let payNetworks = [];
+
+/** Запрос адреса и QR: сеть дописывается только когда её явно выбрали. */
+function chainQuery() {
+  return payChain ? `?chain=${encodeURIComponent(payChain)}` : '';
+}
+
 /** Обновление сессии: если cookie жива — получим токен, иначе предложим войти. */
 async function bootSession() {
+  if (apiProvider) {
+    token = currentToken();
+    return Boolean(token);
+  }
   const res = await api('/auth/refresh', { method: 'POST' });
   if (res.ok && res.data?.access_token) {
     token = res.data.access_token;
@@ -86,14 +127,17 @@ function itemIcon(product) {
   return img;
 }
 
-function renderProducts(catalog, purchasesEnabled, walletsReady = true) {
+function renderProducts(catalog, purchasesEnabled, walletsReady = true, emptyMessage = 'Каталог пуст: товары появятся позже.') {
   const host = $('[data-pay="products"]');
   if (!host) return;
-  host.innerHTML = '';
+  host.replaceChildren();
   const products = Array.isArray(catalog?.products) ? catalog.products : [];
 
   if (!products.length) {
-    host.innerHTML = '<p class="pay-muted">Каталог пуст: товары появятся позже.</p>';
+    const empty = document.createElement('p');
+    empty.className = 'pay-muted';
+    empty.textContent = emptyMessage;
+    host.append(empty);
     return;
   }
 
@@ -119,7 +163,7 @@ function renderProducts(catalog, purchasesEnabled, walletsReady = true) {
 
     const price = document.createElement('span');
     price.className = 'pay-price';
-    price.textContent = `${product.price} USDT`;
+    price.textContent = `${product.price} USD`;
 
     const button = document.createElement('button');
     button.type = 'button';
@@ -127,7 +171,7 @@ function renderProducts(catalog, purchasesEnabled, walletsReady = true) {
     // Оплата может быть включена, а кошельки — ещё нет (не настроен Signer).
     // Честнее показать «Нужен кошелёк», чем дать нажать и получить отказ.
     button.textContent = !purchasesEnabled ? 'Скоро' : walletsReady ? 'Купить' : 'Нужен кошелёк';
-    button.disabled = !purchasesEnabled || !walletsReady || !token;
+    button.disabled = !purchasesEnabled || !walletsReady || !currentToken();
     if (purchasesEnabled && !walletsReady) {
       button.title = 'Кошельки выдаются после настройки Signer — шаги в docs/PAY-SIGNER.md';
     }
@@ -154,16 +198,29 @@ function renderHistory(history) {
     date.textContent = new Date(row.createdAt).toLocaleString('ru-RU');
     const what = document.createElement('td');
     what.textContent = REASON_TEXT[row.reason] || row.reason;
+    // Для пополнения даём ссылку на перевод: игрок сверяет его в сети, а не по
+    // нашей строчке. `txUrl` строит сервер — у клиента нет ни карты эксплореров,
+    // ни права решать, какая сеть сейчас активна.
+    if (row.txUrl) {
+      const tx = document.createElement('a');
+      tx.className = 'pay-tx-link';
+      tx.href = row.txUrl;
+      tx.target = '_blank';
+      tx.rel = 'noopener noreferrer';
+      tx.textContent = t(lang, 'history.tx');
+      what.append(tx);
+    }
     const sum = document.createElement('td');
     sum.className = row.delta > 0 ? 'pay-plus' : 'pay-minus';
-    sum.textContent = `${row.delta > 0 ? '+' : ''}${row.amount} USDT`;
+    const unit = row.asset || (row.reason === 'deposit' ? 'USDT' : 'USD');
+    sum.textContent = `${row.delta > 0 ? '+' : ''}${row.amount} ${unit}`;
     tr.append(date, what, sum);
     body.append(tr);
   }
 }
 
 async function loadAccount() {
-  if (!token) {
+  if (!currentToken()) {
     setText('[data-pay="balance"]', '—');
     setText('[data-pay="wallet-hint"]', 'Войдите в игру, чтобы увидеть баланс.');
     return;
@@ -173,23 +230,23 @@ async function loadAccount() {
     setText('[data-pay="wallet-hint"]', 'Не удалось загрузить баланс.');
     return;
   }
-  setText('[data-pay="balance"]', `${res.data.balance} USDT`);
+  setText('[data-pay="balance"]', `${res.data.balance} USD`);
   setText(
     '[data-pay="wallet-hint"]',
-    res.data.purchasesEnabled ? 'USDT зачисляются из подтверждённых переводов на ваш адрес.' : 'Покупки выключены в этой сборке.',
+    res.data.purchasesEnabled ? 'Пополнения USDC зачисляются после подтверждений сети; баланс учитывается в USD.' : 'Покупки выключены в этой сборке.',
   );
   const premium = res.data.premium;
   setText(
     '[data-pay="premium"]',
     premium?.active
       ? `Premium активен${premium.until ? ` до ${new Date(premium.until).toLocaleDateString('ru-RU')}` : ''}.`
-      : 'Premium не активен: 5 USDT за 30 дней — значок, эксклюзивный корпус, +1 ячейка гаража и +2 попытки арены.',
+      : 'Premium не активен: 5 USD за 30 дней — значок, эксклюзивный корпус, +1 ячейка гаража и +2 попытки арены.',
   );
   renderHistory(res.data.history);
 }
 
 const ERROR_TEXT = {
-  insufficient_funds: 'Не хватает USDT на балансе.',
+  insufficient_funds: 'Не хватает USD на балансе.',
   unknown_product: 'Такого товара нет.',
   bad_idem_key: 'Ошибка ключа покупки — обновите страницу.',
   purchases_disabled: 'Покупки выключены в этой сборке.',
@@ -206,7 +263,7 @@ async function buy(product, button) {
   });
   if (res.ok) {
     button.textContent = 'Куплено';
-    setText('[data-pay="wallet-hint"]', `${product.title}: выдано. Баланс ${res.data.balance} USDT.`);
+    setText('[data-pay="wallet-hint"]', `${product.title}: выдано. Баланс ${res.data.balance} USD.`);
     await loadAccount();
     return;
   }
@@ -220,17 +277,89 @@ async function buy(product, button) {
 // маршрут на сервере был, а кнопки не было.
 const DEPOSIT_ERRORS = {
   signer_not_configured: 'Адрес выдаётся после настройки Signer. Пока кошелёк не готов — пополнение недоступно.',
+  // Причины, по которым сервер принципиально не выдаёт адрес. Каждая из них
+  // значит «деньги уйдут в никуда», поэтому формулировка обязана быть человеческой.
+  bsc_usdc_contract_missing: 'Для BNB Chain не задан тестовый контракт USDC — приём в этой сети выключен намеренно.',
+  polygon_usdc_contract_missing: 'Для Polygon не задан тестовый контракт USDC — приём в этой сети выключен намеренно.',
+  // Старые коды оставлены для совместимости с уже запущенными версиями Worker.
+  bsc_rail_not_wired: 'Депозитный рельс BNB Chain ещё настраивается: адрес пока не выдаётся.',
+  bsc_contract_missing: 'Для BNB Chain не задан контракт USDC — приём выключен намеренно.',
+  polygon_contract_missing: 'Для Polygon не задан контракт USDC — приём выключен намеренно.',
+  chain_not_enabled: 'Эта сеть ещё не включена на сервере — выберите другую.',
+  deposit_chain_not_scanned: 'Сеть временно не настроена для сканирования. Попробуйте позже или выберите готовую сеть.',
+  deposit_asset_not_supported: 'Новые пополнения принимаются только в USDC на BNB Chain или Polygon.',
+  bad_chain: 'Сеть не распознана — обновите страницу и выберите её заново.',
+  usdc_contract_missing: 'Сервер не знает контракт USDC для этой сети — приём выключен.',
+  pay_chain_unknown: 'В настройках указана неизвестная сеть, поэтому деньги не принимаются.',
+  rail_not_ready: 'Эта сеть пока не готова для пополнений. Выберите другую сеть или попробуйте позже.', 
+  // Сеть в базе и формат адреса разошлись — такое возможно только после ручной
+  // правки. Смену сети этот код ловить больше не должен: адрес теперь привязан к
+  // сети, и при переезде игрок получает второй адрес, а не отказ.
+  address_chain_mismatch: 'Адрес в аккаунте не совпадает с сетью — мы не примем платёж, чтобы деньги не ушли в никуда. Напишите в поддержку.',
   signer_unavailable: 'Сервис подписи недоступен. Попробуйте позже.',
-  deposits_disabled: 'Приём USDT выключен в этой сборке.',
+  deposits_disabled: 'Приём USDC выключен в этой сборке.',
   pay_unavailable: 'Платёжная база недоступна. Попробуйте позже.',
   no_session: 'Войдите в игру, чтобы получить адрес.',
 };
+
+/**
+ * PNG как `data:`-ссылка. Иначе нельзя: маршрут закрыт Bearer-токеном (cookie
+ * сервер не принимает намеренно), а `<img>` заголовок `Authorization` отправить
+ * не может — картинку забираем сами и отдаём её через URL, который разрешает CSP
+ * страницы (`img-src 'self' data:`). В `innerHTML` ничего не вставляем: `<img>`
+ * с растровым источником безопасен по определению, и политика клиента запрещает
+ * SVG в интерфейсе (worker/test/unit/sprites.test.ts).
+ */
+function pngDataUri(bytes) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return `data:image/png;base64,${btoa(binary)}`;
+}
+
+async function loadQr() {
+  const box = $('[data-pay="qr-box"]');
+  const img = $('[data-pay="qr"]');
+  if (!box || !img) return;
+  try {
+    // Расширения у пути намеренно нет: по политике ассетов векторные файлы —
+    // только для иконок из client/, а это генерируемый сервером ответ (PNG).
+    const bearer = currentToken();
+    const res = await fetch(`/pay/qr${chainQuery()}`, {
+      credentials: 'include',
+      headers: bearer ? { Authorization: `Bearer ${bearer}` } : {},
+    });
+    if (!res.ok) throw new Error(String(res.status));
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    // Сигнатура PNG вместо «доверяем content-type»: маршрут может ответить и
+    // JSON-ошибкой (например, прокси), а в `<img>` должно попасть только изображение.
+    if (bytes.length < 8 || bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) {
+      throw new Error('not an image');
+    }
+    img.src = pngDataUri(bytes);
+    img.alt = t(lang, 'deposit.qrAlt');
+    box.hidden = false;
+  } catch {
+    // Картинка — способ не перепечатать адрес, а не условие оплаты: без неё
+    // адрес всё равно на экране, поэтому просто прячем блок.
+    box.hidden = true;
+    img.removeAttribute('src');
+  }
+}
 
 function addressBlock(state) {
   const node = $('[data-pay="address"]');
   if (node) {
     node.textContent = state.address;
     node.classList.toggle('is-ready', state.ready);
+  }
+  const link = $('[data-pay="explorer"]');
+  if (link) {
+    // Ссылка приходит с сервера вместе с сетью: «Tronscan» для TRON и «BscScan»
+    // для BNB — это разные сайты, и зашивать их в клиент нельзя.
+    const url = state.explorer?.addressUrl || '';
+    link.href = url;
+    link.hidden = !url;
+    if (url) link.textContent = `${t(lang, 'deposit.explorer')}: ${state.explorer.name}`;
   }
   const copy = $('[data-pay="copy-btn"]');
   if (copy) copy.hidden = !state.ready;
@@ -244,7 +373,8 @@ function addressBlock(state) {
 }
 
 async function loadDeposit() {
-  if (!token) {
+  if (!currentToken()) {
+    lastAddressData = null;
     addressBlock({
       address: t(lang, 'deposit.address'),
       ready: false, canAsk: false,
@@ -252,18 +382,36 @@ async function loadDeposit() {
     });
     return;
   }
-  const res = await api('/pay/address.json');
+  if (!depositsEnabled) {
+    lastAddressData = null;
+    addressBlock({
+      address: lang === 'en' ? 'USDC top-ups are disabled in this build.' : 'Приём USDC выключен в этой сборке.',
+      ready: false, canAsk: false,
+      note: lang === 'en' ? 'No deposit address is available.' : 'Адрес пополнения не выдаётся.',
+    });
+    return;
+  }
+  // Сеть в запросе — ЕДИНСТВЕННЫЙ источник для адреса и для QR: `payChain` это
+  // то, что нажал игрок (или ничего). Подставлять сюда сеть из ответа было бы
+  // ловушкой: при следующей загрузке QR спросил бы «ту же сеть», а сервер к тому
+  // времени уже мог вернуть другую — картинка ушла бы не на тот адрес.
+  const res = await api(`/pay/address.json${chainQuery()}`);
   if (res.ok) {
+    lastAddressData = res.data;
     addressBlock({
       address: res.data.address,
       ready: true,
       canAsk: false,
-      note: lang === 'en'
-        ? `Network: ${res.data.network}. Token: USDT (${res.data.contract}).`
-        : `Сеть: ${res.data.network === 'mainnet' ? 'TRON mainnet' : res.data.network}. Токен: USDT (${res.data.contract}).`,
+      explorer: res.data.explorer,
+      // Сеть приходит с сервера. Раньше она выводилась из пути в URL и из
+      // зашитого «TRON mainnet» — при смене цепи это означало бы «на экране одна
+      // сеть, а деньги идут в другую».
+      note: networkNote(res.data, lang),
     });
+    await loadQr();
     return;
   }
+  lastAddressData = null;
   addressBlock({
     address: lang === 'en' ? 'Address is not available yet.' : 'Адрес пока недоступен.',
     ready: false,
@@ -290,39 +438,241 @@ function wireDeposit() {
   });
 }
 
-async function boot() {
-  const [catalog, session] = await Promise.all([api('/pay/products.json'), bootSession()]);
+const NETWORK_ICONS = {
+  tron: '/icons/networks/tron.png',
+  bsc: '/icons/networks/bnb.png',
+  polygon: '/icons/networks/polygon.png',
+};
 
-  if (catalog.ok) {
-    const network = location.pathname.includes('nile') ? 'nile' : 'по данным сервера';
-    setText('[data-pay="network"]', `Сеть: ${network}`);
-    const walletsReady = catalog.data.wallets === 'ready';
-    setText(
-      '[data-pay="purchases"]',
-      !catalog.data.purchasesEnabled
+function networkIcon(chain, size = 20) {
+  const src = NETWORK_ICONS[String(chain || '').toLowerCase()];
+  if (!src) return null;
+  const img = document.createElement('img');
+  img.className = 'pay-network-icon';
+  img.src = src;
+  img.alt = '';
+  img.width = size;
+  img.height = size;
+  return img;
+}
+
+/** Иконки отображают ровно те asset и chain, которые вернул сервер. */
+function renderDepositMethod() {
+  const box = $('[data-pay="method"]');
+  if (!box) return;
+  const asset = payNetworks.find((net) => net.chain === (payChain || payActiveChain))?.asset || payAsset || 'USDC';
+  const assetNode = $('[data-pay="asset"]');
+  if (assetNode) assetNode.textContent = asset;
+
+  const networkBox = $('[data-pay="method-network"]');
+  if (!networkBox) return;
+  networkBox.replaceChildren();
+  const chain = payChain || payActiveChain;
+  const network = payNetworks.find((net) => net.chain === chain);
+  const label = network?.label || (chain === payActiveChain ? payActiveNetworkLabel : '') || '';
+  const icon = networkIcon(chain, 24);
+  if (icon) networkBox.append(icon);
+  const name = document.createElement('span');
+  name.textContent = label || (lang === 'en' ? 'Network unavailable' : 'Сеть не получена');
+  networkBox.append(name);
+  box.hidden = false;
+}
+
+/**
+ * Кнопки сетей над адресом. Одна сеть — блока выбора нет, но выбранная сеть
+ * всё равно видна рядом с иконкой USDC. Неготовые сети не нажимаются.
+ */
+function renderChains() {
+  const box = $('[data-pay="chains"]');
+  if (!box) return;
+  box.replaceChildren();
+  if (payNetworks.length < 2) {
+    box.hidden = true;
+    renderDepositMethod();
+    return;
+  }
+  box.hidden = false;
+  const current = payChain || payActiveChain;
+  for (const net of payNetworks) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ghost pay-chain';
+    btn.dataset.chain = String(net.chain);
+    const selected = net.chain === current;
+    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+    btn.disabled = !net.ready || !depositsEnabled;
+    const suffix = !net.ready
+      ? (lang === 'en' ? ' — not ready yet' : ' — ещё не готова')
+      : selected ? (lang === 'en' ? ' — selected' : ' — выбрана') : '';
+    const icon = networkIcon(net.chain, 18);
+    if (icon) btn.append(icon);
+    btn.append(document.createTextNode(`${net.label || net.chain}${suffix}`));
+    btn.title = lang === 'en'
+      ? 'Send USDC on this network only: the same address on another network is not found by us.'
+      : 'Отправляйте USDC только в этой сети: тот же адрес в другой сети мы не найдём.';
+    btn.addEventListener('click', () => {
+      if (payChain === net.chain) return;
+      payChain = String(net.chain);
+      setText('[data-pay="network"]', `Сеть: ${net.label || net.chain}`);
+      renderChains();
+      renderDepositMethod();
+      loadDeposit();
+    });
+    box.appendChild(btn);
+  }
+  renderDepositMethod();
+}
+
+/** Строка под адресом: сеть, контракт и предупреждение про дробную часть. */
+function networkNote(data, lang) {
+  const label = data.networkLabel || data.network || '—';
+  const asset = data.asset || payAsset || 'USDC';
+  const contract = data.contract ? `, контракт ${data.contract}` : '';
+  // На 18-значной сети хвост отбрасывается: «1.0000000000005» зачислится как «1».
+  const conf = Number(data.confirmations) > 0 ? ` · зачисление после ${data.confirmations} подтверждений` : '';
+  const rounding = Number(data.decimals) > 6
+    ? (lang === 'en' ? ` Send a whole number: the fraction is not credited.` : ` Отправляйте целое число ${asset}: дробная часть не зачислится.`)
+    : '';
+  if (lang === 'en') {
+    const confEn = Number(data.confirmations) > 0 ? ` · credited after ${data.confirmations} confirmations` : '';
+    return `Network: ${label}. Token: ${asset}${contract}.${confEn}${rounding}`;
+  }
+  return `Сеть: ${label}. Токен: ${asset}${contract}.${conf}${rounding}`;
+}
+
+async function boot({ firstMount = true } = {}) {
+  setLang(initialLang());
+  const [catalog, status, session] = await Promise.all([
+    api('/pay/products.json'),
+    api('/pay/status.json'),
+    bootSession(),
+  ]);
+  const statusData = status.ok ? status.data : null;
+  const catalogData = catalog.ok ? catalog.data : null;
+  const configData = catalogData || statusData || {};
+  const flags = statusData?.flags || {};
+
+  // Status is the read-only source for money switches and networks. If it is
+  // unavailable, preserve the old catalogue fallback; never invent a chain.
+  payNetworks = Array.isArray(catalogData?.networks)
+    ? catalogData.networks
+    : Array.isArray(statusData?.networks) ? statusData.networks : [];
+  payActiveChain = String(catalogData?.chain || statusData?.chain || '');
+  payActiveNetworkLabel = String(catalogData?.networkLabel || statusData?.networkLabel || '');
+  payAsset = String(catalogData?.asset || statusData?.asset || 'USDC');
+  depositsEnabled = typeof flags.deposits === 'boolean' ? flags.deposits : true;
+  const paymentsEnabled = typeof flags.payments === 'boolean' ? flags.payments : true;
+  const purchasesEnabled = typeof flags.purchases === 'boolean'
+    ? flags.purchases
+    : Boolean(catalogData?.purchasesEnabled);
+  const wallets = String(configData.wallets || 'off');
+  const walletsReady = wallets === 'ready';
+
+  const activeNetwork = payNetworks.find((net) => net.chain === payActiveChain);
+  setText('[data-pay="network"]', activeNetwork?.label || payActiveNetworkLabel
+    ? `Сеть: ${activeNetwork?.label || payActiveNetworkLabel}`
+    : status.ok || catalog.ok ? 'Сеть не настроена' : 'Статус сети недоступен');
+  setText(
+    '[data-pay="purchases"]',
+    !paymentsEnabled
+      ? 'Магазин отключён'
+      : !purchasesEnabled
         ? 'Покупки: выключены'
         : walletsReady
           ? 'Покупки: включены'
-          : 'Покупки: включены · кошельки: нужен Signer',
-    );
-    renderProducts(catalog.data, Boolean(catalog.data.purchasesEnabled), walletsReady);
-  } else {
-    setText('[data-pay="network"]', 'Сервис недоступен');
-    setText('[data-pay="purchases"]', 'Покупки: выключены');
-    renderProducts({ products: [] }, false, false);
+          : 'Покупки: включены · кошелёк ещё не готов',
+  );
+  renderChains();
+
+  let emptyMessage = 'Каталог пуст: товары появятся позже.';
+  if (!paymentsEnabled) emptyMessage = 'Магазин выключен в этой сборке.';
+  else if (!catalog.ok) emptyMessage = 'Каталог временно недоступен. Попробуйте позже.';
+  renderProducts(catalogData || { products: [] }, purchasesEnabled && paymentsEnabled, walletsReady, emptyMessage);
+
+  if (!mountedRoots.has(activeRoot)) {
+    mountedRoots.add(activeRoot);
+    wireDeposit();
+    for (const button of $all('[data-lang]')) {
+      button.addEventListener('click', () => {
+        setLang(button.dataset.lang);
+        if (autoLoadDeposit) loadDeposit();
+        else if (lastAddressData) {
+          addressBlock({
+            address: lastAddressData.address,
+            ready: true,
+            canAsk: false,
+            explorer: lastAddressData.explorer,
+            note: networkNote(lastAddressData, lang),
+          });
+        }
+      });
+    }
   }
 
-  setLang(initialLang());
-  for (const b of $all('[data-lang]')) {
-    b.addEventListener('click', () => { setLang(b.dataset.lang); loadDeposit(); });
-  }
-  wireDeposit();
-  await loadDeposit();
-  if (session) await loadAccount();
-  else {
+  if (!session) {
+    setText('[data-pay="balance"]', '—');
     setText('[data-pay="wallet-hint"]', 'Войдите в игру, чтобы увидеть баланс.');
+  } else if (paymentsEnabled) {
     await loadAccount();
+  } else {
+    setText('[data-pay="balance"]', '—');
+    setText('[data-pay="wallet-hint"]', 'Платёжный контур выключен.');
+    setText('[data-pay="premium"]', 'Premium недоступен, пока магазин выключен.');
+    renderHistory([]);
+  }
+
+  if (autoLoadDeposit) {
+    await loadDeposit();
+  } else if (firstMount) {
+    addressBlock({
+      address: t(lang, 'deposit.address'),
+      ready: false,
+      canAsk: Boolean(session && depositsEnabled),
+      note: depositsEnabled ? t(lang, 'deposit.note') : 'Приём USDC выключен в этой сборке.',
+    });
   }
 }
 
-boot();
+/** Mount the existing Astra Pay screen either as a standalone page or in-game. */
+export async function mountPayScreen(root = document, options = {}) {
+  activeRoot = root || document;
+  apiProvider = typeof options.api === 'function' ? options.api : null;
+  tokenProvider = typeof options.getToken === 'function' ? options.getToken : null;
+  autoLoadDeposit = options.autoAddress !== false;
+  if (tokenProvider) token = currentToken();
+  const firstMount = !mountedRoots.has(activeRoot);
+  return boot({ firstMount });
+}
+
+/** Clear private wallet data when the player signs out of the game. */
+export function resetPayScreen(root = activeRoot) {
+  activeRoot = root || document;
+  token = '';
+  payChain = '';
+  payActiveChain = '';
+  payActiveNetworkLabel = '';
+  payNetworks = [];
+  payAsset = 'USDC';
+  lastAddressData = null;
+  depositsEnabled = false;
+  setText('[data-pay="balance"]', '—');
+  setText('[data-pay="wallet-hint"]', 'Войдите в игру, чтобы увидеть баланс.');
+  setText('[data-pay="premium"]', 'Premium: войдите в игру.');
+  setText('[data-pay="network"]', 'Сеть: проверяем…');
+  setText('[data-pay="purchases"]', 'Покупки: проверяем…');
+  renderProducts({ products: [] }, false, false, 'Каталог загружается после входа.');
+  renderHistory([]);
+  const qrBox = $('[data-pay="qr-box"]');
+  const qr = $('[data-pay="qr"]');
+  if (qrBox) qrBox.hidden = true;
+  if (qr) qr.removeAttribute('src');
+  const method = $('[data-pay="method"]');
+  if (method) method.hidden = true;
+  const chains = $('[data-pay="chains"]');
+  if (chains) { chains.hidden = true; chains.replaceChildren(); }
+  addressBlock({ address: t(lang, 'deposit.address'), ready: false, canAsk: false, note: t(lang, 'deposit.note') });
+}
+
+if (document.body?.hasAttribute('data-pay-page')) {
+  mountPayScreen(document);
+}

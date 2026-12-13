@@ -315,8 +315,6 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .08); }
 }
 .cta:hover:not(:disabled) { box-shadow: 0 16px 32px rgba(61, 220, 132, .3); }
 
-.turnstile { display: flex; justify-content: center; margin: 0 0 14px; }
-
 .tabs, .choices, .stack { display: flex; gap: 8px; flex-wrap: wrap; }
 .tabs {
   margin-bottom: 16px; padding: 4px; background: rgba(4, 9, 20, .55);
@@ -453,6 +451,10 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .08); }
 
 /* ── Крафт ───────────────────────────────────── */
 .craft-card { display: grid; grid-template-columns: 56px 1fr; gap: 12px; align-items: start; }
+/* Два круга рецептов: заголовок группы отделяет стартовые от дальних. */
+.craft-group { display: grid; gap: 8px; margin-top: 6px; }
+.craft-group-title { margin: 12px 0 0; font-size: 13px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.craft-group > p.muted { margin: 0; font-size: 11px; line-height: 1.4; }
 .craft-art { width: 56px; height: 56px; object-fit: contain; image-rendering: pixelated; filter: drop-shadow(0 6px 10px rgba(0, 0, 0, .45)); }
 .craft-info { min-width: 0; }
 .craft-info p { margin: 0 0 6px; font-size: 11px; line-height: 1.35; }
@@ -482,7 +484,10 @@ button.ghost:hover:not(:disabled) { background: rgba(255, 255, 255, .08); }
 .res-name { display: inline-flex; align-items: center; gap: 6px; }
 .card .label { display: inline-flex; align-items: center; }
 button .icon-sm { margin-right: 8px; }
-.sprite-thumb { height: auto; image-rendering: pixelated; }
+/* Размер резервируется до загрузки PNG: без aspect-ratio карточка в «Флоте»
+   подпрыгивала на ~48 px, как только подтягивался спрайт, — оттого раздел и
+   «прыгал вверх-вниз» на каждом плановом обновлении. */
+.sprite-thumb { width: 96px; aspect-ratio: 2 / 1; height: auto; image-rendering: pixelated; object-fit: contain; }
 
 /* ── Сетка планет ────────────────────────────── */
 .planet-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -524,12 +529,15 @@ button .icon-sm { margin-right: 8px; }
 .planet-detail .res-list span { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
 .planet-detail-info { min-width: 0; }
 
-.screen-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; }
-.screen-title h2 { margin: 0; }
+.screen-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 2px; flex-wrap: wrap; }
+.screen-title h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 .badge {
   font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--accent);
   padding: 4px 8px; border-radius: 999px; border: 1px solid rgba(53, 214, 232, .35);
   background: rgba(53, 214, 232, .08); white-space: nowrap;
+  /* Бейдж не сжимается, но и не лезет за контур: лишний переносится на вторую
+     строку — там, где заголовок позволил flex-wrap. */
+  flex: 0 0 auto;
 }
 
 .kinds { margin: 0; }
@@ -695,7 +703,8 @@ footer { max-width: 1180px; margin: 0 auto; padding: 0 22px 26px; color: var(--m
   background: rgba(10, 18, 36, .55);
 }
 .mission.is-done { border-color: rgba(61, 220, 132, .35); background: rgba(61, 220, 132, .06); }
-.mission-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mission-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.mission-head b { min-width: 0; overflow-wrap: anywhere; }
 .mission-head b { font-size: 14px; }
 .mission p { margin: 4px 0 8px; font-size: 12px; }
 .mission-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 10px; font-size: 12px; }
@@ -1001,6 +1010,164 @@ body {
   background-size: cover;
 }
 
+/* --- Аркада: десять мини-игр (этап 18) ------------------------------------- */
+
+.arcade-catalog {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+  margin: 18px 0;
+}
+
+.arcade-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(140, 170, 255, 0.22);
+  background: linear-gradient(180deg, rgba(18, 30, 58, 0.9), rgba(10, 18, 38, 0.9));
+}
+
+.arcade-tile-art {
+  width: 64px;
+  height: 64px;
+  image-rendering: auto;
+}
+
+.arcade-tile h4 { margin: 0; font-size: 1.02rem; }
+.arcade-tile p { margin: 0; font-size: 0.84rem; }
+.arcade-tile-body { display: flex; flex-direction: column; gap: 6px; }
+.arcade-tile-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: 0.76rem; color: var(--muted, #8ea6d8); }
+.arcade-tile-meta span { padding: 2px 8px; border-radius: 999px; background: rgba(120, 160, 255, 0.12); }
+
+.arcade-open { margin: 14px 0 4px; }
+.arcade-open-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.arcade-open-head h3 { margin: 0; flex: 1; font-size: 1.1rem; }
+.arcade-stage { background-image: url('/sprites/bg/arcade.png'); }
+.arcade-note { margin: 12px 0 0; font-size: 0.78rem; }
+.arcade-running-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: rgba(6, 11, 28, 0.85);
+  border-top: 1px solid rgba(140, 170, 255, 0.18);
+}
+
+.arcade-board { padding: 16px; background: rgba(8, 14, 32, 0.75); }
+
+/* Тип управления аркадой: строка переключателя + экранная крестовина для тача.
+   Подсветка опирается на border, а не на box-shadow: у кнопок и так свой слой
+   тени, и без рамки активная кнопка неотличима от соседней. */
+.arcade-controls {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+  margin: 12px 0 4px; padding: 8px 10px;
+  background: rgba(4, 9, 20, .55); border: 1px solid var(--line); border-radius: 14px;
+}
+.arcade-controls-label { color: var(--muted); font-size: .78rem; letter-spacing: .04em; text-transform: uppercase; }
+.arcade-control-btn { padding: 7px 14px; font-size: .86rem; }
+.arcade-control-btn.is-on {
+  background: linear-gradient(135deg, rgba(53, 214, 232, .22), rgba(124, 140, 255, .22));
+  color: var(--text); box-shadow: none; border-color: rgba(53, 214, 232, .45);
+}
+.arcade-pad { display: flex; align-items: center; gap: 14px; margin-left: auto; }
+.arcade-pad-dpad { display: grid; grid-template-columns: repeat(3, 44px); grid-template-rows: repeat(3, 44px); gap: 4px; }
+.arcade-pad-btn {
+  min-height: 44px; padding: 0; font-size: .95rem; touch-action: none; user-select: none;
+  -webkit-user-select: none;
+}
+.arcade-pad-mid { display: grid; place-items: center; color: var(--line); }
+.arcade-pad-btn.is-action { padding: 0 18px; font-size: .82rem; letter-spacing: .06em; }
+@media (max-width: 640px) {
+  .arcade-pad { width: 100%; justify-content: space-between; margin-left: 0; }
+}
+
+.arcade-grid9 {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(26px, 1fr));
+  gap: 2px;
+  max-width: 460px;
+  margin: 0 auto;
+}
+
+.arcade-cell {
+  aspect-ratio: 1;
+  border: 1px solid rgba(140, 170, 255, 0.25);
+  background: rgba(16, 28, 56, 0.8);
+  color: #eaf2ff;
+  font-size: clamp(0.78rem, 2.2vw, 1.05rem);
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+/* Границы блоков 3×3 — как в бумажном судоку, чтобы глаз не искал столбцы. */
+.arcade-cell:nth-child(9n + 3), .arcade-cell:nth-child(9n + 6) { border-right-width: 3px; border-right-color: rgba(160, 200, 255, 0.6); }
+.arcade-cell:nth-child(n + 19):nth-child(-n + 27), .arcade-cell:nth-child(n + 46):nth-child(-n + 54) { border-bottom-width: 3px; border-bottom-color: rgba(160, 200, 255, 0.6); }
+.arcade-cell.is-given { color: #9fb6e6; background: rgba(30, 44, 78, 0.9); cursor: default; }
+.arcade-cell.is-sel { outline: 2px solid #7de2b0; outline-offset: -2px; }
+
+.arcade-pad { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; margin-top: 12px; }
+.arcade-digit { min-width: 44px; padding: 6px 10px; }
+
+.arcade-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(74px, 1fr));
+  gap: 8px;
+  max-width: 620px;
+  margin: 0 auto;
+}
+
+.arcade-card {
+  aspect-ratio: 3 / 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(140, 170, 255, 0.3);
+  background: rgba(14, 24, 48, 0.9);
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.arcade-card img { width: 100%; height: auto; }
+.arcade-card.is-open { border-color: #aef4ff; transform: translateY(-2px); }
+.arcade-card.is-done { opacity: 0.45; border-color: #7de2b0; }
+
+.arcade-sequence { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+.arcade-nodes { display: grid; grid-template-columns: repeat(2, minmax(84px, 120px)); gap: 10px; }
+.arcade-node {
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: 16px;
+  border: 1px solid rgba(140, 170, 255, 0.28);
+  background: rgba(12, 22, 44, 0.85);
+  cursor: pointer;
+}
+.arcade-node img { width: 100%; height: auto; }
+.arcade-node.is-flash { border-color: #fff; box-shadow: 0 0 22px rgba(174, 244, 255, 0.6); }
+.arcade-node:disabled { cursor: progress; }
+
+.arcade-allten {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(140, 170, 255, 0.2);
+  background: rgba(14, 24, 48, 0.6);
+}
+.arcade-allten.is-done { border-color: rgba(255, 214, 120, 0.45); background: rgba(40, 34, 20, 0.55); }
+.arcade-allten p { margin: 4px 0 0; font-size: 0.82rem; }
+
+@media (prefers-reduced-motion: reduce) {
+  .arcade-card, .arcade-node { transition: none; }
+}
+
 /* --- Профиль, косметика, гараж, модули (этапы 14–15) --------------------- */
 
 .profile-card {
@@ -1029,9 +1196,50 @@ body {
 .garage-block { margin-bottom: 16px; }
 .garage-grid { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
 .garage-slot { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 104px; }
-.garage-cell { width: 96px; height: 96px; }
+/* Рамка ячейки — фон, чтобы внутрь можно было положить сам корабль. */
+.garage-cell {
+  position: relative; width: 96px; height: 96px; display: grid; place-items: center;
+  background: center / contain no-repeat url('/sprites/garage/slot_empty.png');
+}
+.garage-slot.is-filled .garage-cell { background-image: url('/sprites/garage/slot_filled.png'); }
+.garage-slot.is-locked .garage-cell { background-image: url('/sprites/garage/slot_locked.png'); }
+.garage-ship {
+  width: 72px; height: 36px; object-fit: contain; image-rendering: pixelated;
+  filter: drop-shadow(0 1px 0 rgba(0, 0, 0, .5));
+}
+.garage-slot.is-hurt .garage-ship { filter: drop-shadow(0 0 4px rgba(255, 99, 99, .75)); }
+.garage-dur {
+  position: absolute; right: 8px; top: 8px; font-size: 9px; line-height: 1;
+  padding: 2px 4px; border-radius: 4px; background: rgba(11, 18, 32, .8); color: #c9ced6;
+}
+.garage-slot.is-hurt .garage-dur { color: #ff8b8b; }
 .garage-label { font-size: 0.75rem; opacity: 0.8; }
+.garage-sub { font-size: 0.66rem; opacity: 0.62; }
 .garage-slot.is-filled .garage-label { opacity: 1; font-weight: 600; }
+.garage-buy { display: flex; flex-direction: column; gap: 4px; }
+.garage-ladder { font-size: 0.68rem; }
+
+/* Полоса слотов: общий элемент гаража, флота и экрана модулей. */
+.rig-pips { display: flex; flex-wrap: wrap; gap: 2px; justify-content: center; position: absolute; left: 4px; right: 4px; bottom: 7px; }
+.rig-pip {
+  position: relative; width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center;
+  background: rgba(11, 18, 32, .72); box-shadow: inset 0 0 0 1px rgba(201, 206, 214, .22);
+}
+.rig-pip img { width: 14px; height: 14px; image-rendering: pixelated; }
+.rig-pip.is-on { background: rgba(53, 214, 232, .16); box-shadow: inset 0 0 0 1px rgba(53, 214, 232, .7); }
+.rig-dots { position: absolute; bottom: 1px; display: flex; gap: 1px; }
+.rig-dots i { width: 2px; height: 2px; border-radius: 50%; background: rgba(201, 206, 214, .3); }
+.rig-dots i.on { background: #35d6e8; }
+.rig-summary { margin: 4px 0 0; font-size: 0.72rem; opacity: .78; }
+.module-rig { position: relative; display: grid; place-items: center; margin: 8px 0; }
+.module-rig .rig-pips { position: static; margin-top: -6px; }
+.module-ship { width: 192px; max-width: 100%; height: 96px; object-fit: contain; image-rendering: pixelated; }
+.module-rig .rig-pip { width: 26px; height: 26px; }
+.module-rig .rig-pip img { width: 20px; height: 20px; }
+.lv-dots { display: inline-flex; gap: 2px; margin-left: 6px; vertical-align: middle; }
+.lv-dots i { width: 5px; height: 5px; border-radius: 50%; background: rgba(201, 206, 214, .28); }
+.lv-dots i.on { background: #35d6e8; }
+.slot-effect { font-size: 0.64rem; opacity: .66; text-align: center; }
 
 .ship-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .ship-tabs button { display: inline-flex; align-items: center; gap: 6px; }
@@ -1116,6 +1324,9 @@ button.ghost, .cta-small { min-height: 36px; }
 @media (max-width: 420px) {
   .garage-slot { width: 88px; }
   .garage-cell { width: 80px; height: 80px; }
+  .garage-ship { width: 60px; height: 30px; }
+  .rig-pip { width: 16px; height: 16px; }
+  .module-ship { width: 150px; height: 76px; }
   .slot-cell { width: 72px; }
 }
 
@@ -1132,4 +1343,308 @@ button.ghost, .cta-small { min-height: 36px; }
 /* Закрытая ячейка гаража: видно, что её можно купить, но она не мешает. */
 .garage-slot.is-locked { opacity: 0.45; }
 .garage-slot.is-locked .garage-label { font-style: italic; }
+/* Картинка ячейки больше не <img>: рамка живёт фоном, корабль лежит сверху. */
+.garage-cell img.garage-cell { display: none; }
 .garage-block { background-image: url('/sprites/garage/hangar_bg.png'); background-size: cover; background-position: center; }
+
+/* Подтверждение «я человек» перед бонусом (Claim и бесплатные боксы).
+   Пунктирная рамка — не кнопка и не награда, это пропуск на выдачу. */
+.bonus-check {
+  display: flex; flex-direction: column; gap: 6px; margin-top: 8px;
+  padding: 8px 10px; border: 1px dashed rgba(53, 214, 232, .35); border-radius: 10px;
+  background: rgba(53, 214, 232, .05);
+}
+.bonus-check p { margin: 0; font-size: 12px; }
+/* Cloudflare рисует сюда iframe фиксированной высоты: держим место заранее,
+   иначе виджет прыгал бы по экрану и сдвигал кнопку. */
+.ts-host { min-height: 68px; max-width: 320px; }
+.bonus-check.is-done { border-style: solid; border-color: rgba(61, 220, 132, .45); background: rgba(61, 220, 132, .07); }
+.bonus-check.is-error { border-style: solid; border-color: rgba(240, 102, 102, .5); background: rgba(240, 102, 102, .07); }
+.bonus-check-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.bonus-check-actions button { font-size: 12px; padding: 6px 10px; }
+/* Виджет в состоянии ошибки прячем, но node живёт дальше: «Повторить» обязан
+   найти тот же контейнер, иначе challenge starting заново лечится только F5. */
+.ts-wrap.is-hidden { display: none; }
+.ts-host iframe { display: block; }
+.bonus-check-block { margin-bottom: 4px; }
+
+/* Боксы (этап 5): карточки контейнеров и результат открытия. */
+.box-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.box-card {
+  display: grid; grid-template-columns: 128px minmax(0, 1fr); gap: 12px; align-items: start;
+  padding: 12px; border: 1px solid var(--line); border-radius: 14px;
+  background: rgba(10, 18, 36, .55);
+}
+.box-card.is-paid { border-color: rgba(240, 138, 36, .35); background: rgba(240, 138, 36, .05); }
+.box-card.is-locked { opacity: .72; }
+.box-art { image-rendering: pixelated; width: 128px; height: 128px; }
+.box-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.box-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+/* Заголовок должен уметь сжиматься, иначе на узкой карточке он выталкивает
+   бейдж цены за рамку. Перенос строки вместо вылеза — то, что просили. */
+.box-head h3 { margin: 0; font-size: 15px; min-width: 0; overflow-wrap: anywhere; }
+.box-card p { margin: 0; font-size: 12px; }
+.box-timer { font-variant-numeric: tabular-nums; font-weight: 700; color: var(--orange, #f08a24); }
+.box-opens { opacity: .8; }
+.badge-paid { border-color: rgba(240, 138, 36, .5); color: var(--orange, #f08a24); }
+.box-result {
+  display: flex; flex-direction: column; gap: 4px; padding: 12px; margin-bottom: 12px;
+  border: 1px solid rgba(61, 220, 132, .4); border-radius: 14px; background: rgba(61, 220, 132, .07);
+}
+.box-history li { display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+@media (max-width: 560px) {
+  .box-card { grid-template-columns: 88px minmax(0, 1fr); }
+  .box-art { width: 88px; height: 88px; }
+}
+
+/* ── Открытие бокса: сцена поверх игры ───────────────────────────────────────
+   Только transform/opacity: на телефоне такое не дёргает раскладку и не вызывает
+   «прыжков» страницы под оверлеем. */
+body.is-box-stage { overflow: hidden; }
+
+.box-stage {
+  position: fixed; inset: 0; z-index: 90; overflow: hidden;
+  display: grid; place-items: center;
+  animation: box-stage-in .22s ease-out both;
+}
+.box-stage-veil {
+  position: absolute; inset: 0;
+  background: radial-gradient(circle at 50% 46%, rgba(11, 18, 32, .78), rgba(6, 10, 20, .94));
+  backdrop-filter: blur(3px);
+}
+.box-stage-glow {
+  position: absolute; left: 50%; top: 46%;
+  width: 46vmin; height: 46vmin; margin: -23vmin 0 0 -23vmin;
+  border-radius: 50%; opacity: 0;
+  background: radial-gradient(circle, rgba(53, 214, 232, .55), rgba(53, 214, 232, 0) 62%);
+}
+.box-stage.is-opened .box-stage-glow { animation: box-glow .9s ease-out .05s both; }
+
+.box-stage-box {
+  position: relative;
+  animation: box-pop .34s cubic-bezier(.2, 1.5, .4, 1) both;
+  will-change: transform, opacity;
+}
+.box-stage-art {
+  width: min(220px, 52vmin); height: auto;
+  image-rendering: pixelated;
+  filter: drop-shadow(0 18px 26px rgba(0, 0, 0, .55));
+  animation: box-hover 2.4s ease-in-out .34s infinite;
+}
+.box-stage.is-shaking .box-stage-art { animation: box-shake .42s ease-in-out both; }
+.box-stage.is-opened .box-stage-box { animation: box-burst .5s ease-in both; }
+
+/* Искры-брызги: угол и дальность приходят из box-stage.js. */
+.box-stage-sparks { position: absolute; left: 50%; top: 46%; pointer-events: none; }
+.box-spark {
+  position: absolute; width: var(--s); height: var(--s);
+  border-radius: 50%; opacity: 0;
+  background: linear-gradient(180deg, #fff, #35d6e8);
+  box-shadow: 0 0 8px rgba(53, 214, 232, .9);
+}
+.box-stage.is-opened .box-spark { animation: box-spark .62s ease-out both; }
+
+/* Ресурсы: вылетают из центра бокса и встают вокруг него. */
+.box-stage-items { position: absolute; inset: 0; pointer-events: none; }
+/* Компактный «жетон»: иконка сверху, количество снизу. Широкие карточки
+   налезали бы друг на друга, когда из бокса падает четыре-пять ресурсов. */
+.box-chip {
+  position: absolute; left: 50%; top: 46%;
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  width: 64px; padding: 5px 4px; border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(10, 18, 36, .92);
+  box-shadow: 0 10px 22px rgba(0, 0, 0, .45);
+  opacity: 0; transform: translate(-50%, -50%) scale(.2);
+}
+.box-chip-art { width: 38px; height: 38px; image-rendering: pixelated; }
+.box-chip-count { font-size: 14px; font-weight: 800; line-height: 1.1; }
+.box-chip-name {
+  font-size: 10px; opacity: .72; max-width: 58px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.box-chip.is-rare { border-color: rgba(139, 92, 246, .75); box-shadow: 0 0 22px rgba(139, 92, 246, .45); }
+.box-chip.is-part { border-color: rgba(240, 138, 36, .7); box-shadow: 0 0 20px rgba(240, 138, 36, .35); }
+
+.box-stage.is-opened .box-chip {
+  animation: box-fly .58s cubic-bezier(.16, .9, .3, 1.25) var(--delay) both;
+}
+/* Промотка: всё уже на местах, без ожидания. */
+.box-stage.is-settled .box-chip {
+  animation: none; opacity: 1;
+  transform: translate(-50%, -50%) translate(var(--tx), var(--ty)) rotate(var(--r)) scale(1);
+}
+.box-stage.is-settled .box-stage-box { display: none; }
+.box-stage.is-settled .box-stage-sparks { display: none; }
+.box-stage.is-settled .box-stage-glow { animation: none; opacity: .35; }
+
+/* Панель итога всегда внизу: чипы встают вокруг центра, панель их не перекрывает. */
+.box-stage-result {
+  position: absolute; z-index: 2; left: 0; right: 0; bottom: max(18px, 5vh);
+  margin-inline: auto; width: fit-content;
+  max-width: min(420px, 88vw); padding: 14px 16px;
+  border: 1px solid rgba(61, 220, 132, .45); border-radius: 16px;
+  background: rgba(9, 16, 30, .96);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, .6);
+  animation: box-result-in .26s ease-out both;
+}
+.box-stage-result b { font-size: 14px; }
+.box-stage-list { list-style: none; margin: 8px 0 10px; padding: 0; display: grid; gap: 4px; }
+.box-stage-list li { display: grid; grid-template-columns: 20px 1fr auto; align-items: center; gap: 8px; font-size: 13px; }
+.box-stage-list img { image-rendering: pixelated; }
+.box-stage-hint { margin: 0 0 10px; font-size: 12px; color: var(--muted, #9fb0c7); }
+.box-stage-result .cta { width: 100%; }
+
+@keyframes box-stage-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes box-pop {
+  0% { transform: scale(.55) translateY(24px); opacity: 0; }
+  70% { transform: scale(1.06) translateY(0); opacity: 1; }
+  100% { transform: scale(1) translateY(0); opacity: 1; }
+}
+@keyframes box-hover {
+  0%, 100% { transform: translateY(0) rotate(-1.2deg); }
+  50% { transform: translateY(-9px) rotate(1.2deg); }
+}
+@keyframes box-shake {
+  0%, 100% { transform: translate(0, 0) rotate(0); }
+  15% { transform: translate(-5px, 2px) rotate(-3deg); }
+  30% { transform: translate(5px, -2px) rotate(3deg); }
+  45% { transform: translate(-6px, -1px) rotate(-3.5deg); }
+  60% { transform: translate(6px, 2px) rotate(3.5deg); }
+  80% { transform: translate(-2px, 0) rotate(-1deg); }
+}
+/* Вспышка: бокс «лопается» вверх и растворяется, оставляя искры. */
+@keyframes box-burst {
+  0% { transform: scale(1); opacity: 1; }
+  35% { transform: scale(1.16) rotate(-2deg); opacity: 1; }
+  100% { transform: scale(1.5) translateY(-10px); opacity: 0; }
+}
+@keyframes box-glow {
+  0% { opacity: 0; transform: scale(.4); }
+  30% { opacity: 1; transform: scale(1.05); }
+  100% { opacity: .35; transform: scale(1.25); }
+}
+@keyframes box-spark {
+  0% { opacity: 0; transform: rotate(var(--a)) translateX(0) scale(.4); }
+  25% { opacity: 1; }
+  100% { opacity: 0; transform: rotate(var(--a)) translateX(var(--d)) scale(.2); }
+}
+@keyframes box-fly {
+  0% { opacity: 0; transform: translate(-50%, -50%) scale(.2); }
+  55% { opacity: 1; }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, -50%) translate(var(--tx), var(--ty)) rotate(var(--r)) scale(1);
+  }
+}
+@keyframes box-result-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* Кому анимация мешает — сразу видит результат: сервер уже всё начислил. */
+@media (prefers-reduced-motion: reduce) {
+  .box-stage, .box-stage-art, .box-stage-box, .box-chip, .box-stage-result { animation: none !important; }
+  .box-chip { opacity: 1; transform: translate(-50%, -50%) translate(var(--tx), var(--ty)) rotate(var(--r)); }
+  .box-stage-box, .box-stage-sparks { display: none; }
+}
+
+/* ── Авиазвено (этап 6) ─────────────────────────────────── */
+/* Экран «Рейс»: сначала то, что уже в воздухе, потом планировщик следующего
+   борта. Кораблей может быть несколько — они летят параллельно. */
+.flight-live { display: grid; gap: 10px; margin-bottom: 14px; }
+.expedition-card { display: grid; gap: 10px; }
+.expedition-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center;
+}
+.expedition-who { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.expedition-who h3 { margin: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.expedition-who p { margin: 0; font-size: 11px; }
+.expedition-ship { image-rendering: pixelated; flex: 0 0 auto; }
+.expedition-head > p { margin: 0; font-size: 11px; text-align: right; }
+/* Выбор корабля в планировщике: чипы по числу свободных бортов. */
+.ship-picker { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 2px; }
+.picker-label { font-size: 11px; color: var(--muted); }
+.ship-chip {
+  display: inline-flex; align-items: center; gap: 6px; min-width: 0; padding: 6px 10px;
+  border-radius: 999px; border: 1px solid rgba(201, 206, 214, .18);
+  background: rgba(11, 18, 32, .72); color: inherit; font-size: 12px; cursor: pointer;
+}
+.ship-chip.selected { border-color: rgba(53, 214, 232, .6); box-shadow: 0 0 0 1px rgba(53, 214, 232, .25); }
+.ship-chip span { min-width: 0; overflow-wrap: anywhere; }
+.ship-chip em { font-style: normal; font-size: 10px; color: var(--muted); }
+.ship-chip img { image-rendering: pixelated; flex: 0 0 auto; }
+
+.plane-block { margin-top: 12px; }
+.plane-block h3 { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plane-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.plane-slot {
+  display: grid; justify-items: center; gap: 4px; padding: 10px 6px;
+  border-radius: 12px; background: rgba(11, 18, 32, .72);
+  border: 1px solid rgba(201, 206, 214, .14);
+}
+.plane-slot.is-locked { opacity: .42; }
+.plane-slot.is-locked .plane-art { filter: grayscale(1) brightness(.55); }
+.plane-art { width: 72px; height: 72px; object-fit: contain; image-rendering: pixelated; }
+.plane-name { font-size: 11px; font-weight: 700; text-align: center; }
+.plane-meta { font-size: 10px; color: var(--muted); text-align: center; line-height: 1.3; }
+.plane-slot.rarity-rare { border-color: rgba(53, 214, 232, .45); }
+.plane-slot.rarity-legendary {
+  border-color: rgba(240, 138, 36, .6);
+  box-shadow: 0 0 0 1px rgba(240, 138, 36, .18), 0 8px 20px rgba(240, 138, 36, .12);
+}
+.plane-find { font-size: 11px; }
+.plane-fly-btn { width: 100%; font-size: 11px; padding: 6px 8px; }
+.box-plane-chances { color: rgba(201, 206, 214, .75); font-size: 11px; }
+
+/* Патруль: машина реально «летит» — полоса неба, дрейф и мягкое качание.
+   Только transform/opacity: на телефоне так не дёргается раскладка. */
+.plane-patrol {
+  display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px;
+  align-items: center; margin: 10px 0; position: relative; overflow: hidden;
+}
+.plane-patrol.is-ready { border-color: rgba(61, 220, 132, .45); background: rgba(61, 220, 132, .06); }
+/* Несколько бортов в воздухе: карточка патруля стала списком, поэтому
+   одноколоночная раскладка и заголовок с кнопкой сдачи. */
+.plane-patrol { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 8px; }
+.plane-patrol-head {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between;
+}
+.plane-patrol-head h3 { margin: 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.plane-patrol-head button { padding: 8px 12px; font-size: 12px; }
+.plane-patrol-list { display: grid; gap: 8px; }
+.plane-patrol-row {
+  display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 10px; align-items: center;
+}
+.plane-patrol-row .plane-patrol-sky { height: 48px; }
+.plane-patrol-row .plane-patrol-art { top: 0; }
+.plane-patrol-name {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; font-weight: 700;
+}
+/* Закладка вылета — то, ради чего звено теперь летает. */
+.plane-salvage { font-size: 10px; color: #3ddc84; text-align: center; line-height: 1.3; }
+.plane-slot.is-flying { border-color: rgba(61, 220, 132, .45); }
+.plane-slot.is-flying .plane-art { opacity: .8; }
+.plane-patrol-sky {
+  position: relative; height: 64px; border-radius: 10px; overflow: hidden;
+  background: linear-gradient(90deg, rgba(11, 18, 32, .9), rgba(53, 214, 232, .14));
+}
+.plane-patrol-sky::after {
+  content: ''; position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(201, 206, 214, .35), transparent);
+}
+.plane-patrol-art {
+  position: absolute; top: 8px; left: 50%; width: 48px; height: 48px;
+  image-rendering: pixelated; margin-left: -24px;
+  animation: plane-drift 3.6s ease-in-out infinite alternate;
+}
+.plane-patrol.is-ready .plane-patrol-art { animation: none; }
+.plane-patrol-info { min-width: 0; display: grid; gap: 4px; }
+.plane-patrol-info h3 { margin: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.plane-patrol-info p { margin: 0; font-size: 11px; }
+.plane-patrol-info button { width: 100%; padding: 8px 10px; font-size: 12px; }
+.plane-timer { display: none; }
+@keyframes plane-drift {
+  from { transform: translate(-14px, 2px) rotate(-4deg); }
+  to { transform: translate(14px, -2px) rotate(4deg); }
+}
+@media (max-width: 520px) {
+  .plane-grid { grid-template-columns: repeat(2, 1fr); }
+}

@@ -1,19 +1,33 @@
 import type { AuthContext } from '../auth/guards';
 import type { Env } from '../env';
-import { json, readJson } from '../http/response';
+import { json, readJson, readJsonSoft } from '../http/response';
 import { ApiError } from '../world/errors';
+import { checkTurnstile } from '../auth/turnstile';
 import { premiumStatus } from '../pay/shop';
 import { ownedCosmetics } from '../pay/cosmetics';
 import type { StyleValue } from '../world/modules/identity';
 import { RUN_MS, expandTrace } from '../shared/minigame';
+import { ARCADE_IDS, INPUT_MAX, type ArcadeInput } from '../shared/arcade';
+import { BOXES, isBoxId } from '../shared/gameData';
 
 function world(env: Env, a: AuthContext) {
   return env.WORLD.get(env.WORLD.idFromName(a.worldId));
 }
 
+/**
+ * Ключ идемпотентности обязан быть коротким и вразумительным.
+ *
+ * Без проверки сюда можно было положить любой текст до 8 КиБ (лимит заголовка),
+ * и он уехал бы в `idempotency_keys` как есть — лишний вес в D1 и способ
+ * замусорить таблицу записями произвольной длины. Формат тот же, что у пачки
+ * (`http/batch.ts`), чтобы клиент не встречал два разных правила.
+ */
+const IDEM_KEY = /^[A-Za-z0-9._:-]{8,64}$/;
+
 function idemKey(request: Request): string {
   const key = request.headers.get('Idempotency-Key') ?? '';
   if (!key) throw new ApiError(400, 'idempotency_key_required');
+  if (!IDEM_KEY.test(key)) throw new ApiError(400, 'bad_idem_key');
   return key;
 }
 
@@ -30,7 +44,12 @@ export async function isPremium(env: Env, a: AuthContext): Promise<boolean> {
   }
 }
 
-export async function me(env: Env, a: AuthContext): Promise<Response> {
+/**
+ * `shipId` (`?ship=`) — для какого корабля планировщик считает планеты и
+ * варианты рейса. Экран «Куда летим» позволяет выбрать любой борт флота, а
+ * радиус, расход и груз у всех разные.
+ */
+export async function me(env: Env, a: AuthContext, shipId: string | null = null): Promise<Response> {
   // server_time нужен клиенту, чтобы таймеры не зависели от часов устройства.
   const premium = await isPremium(env, a);
   // Срок Premium дублируется в мир: по нему сортируется гильдия и рисуется значок.
@@ -40,7 +59,10 @@ export async function me(env: Env, a: AuthContext): Promise<Response> {
       await world(env, a).syncPremium(a.userId, owned.premiumUntil);
     } catch { /* платежи выключены или D1 недоступна — игра идёт без значка */ }
   }
-  return json({ world_id: a.worldId, server_time: Date.now(), premium, ...(await world(env, a).getState(a.userId, premium)) });
+  return json({
+    world_id: a.worldId, server_time: Date.now(), premium,
+    ...(await world(env, a).getState(a.userId, premium, shipId)),
+  });
 }
 
 // ── Профиль: позывной и косметика (этап 17) ─────────────────────────────────
@@ -115,6 +137,71 @@ export async function minigameFinish(request: Request, env: Env, a: AuthContext)
   return json(result);
 }
 
+// ── Аркада: десять мини-игр (этап 18) ────────────────────────────────────────
+//
+// Маршрут тонкий осознанно: он проверяет форму запроса (идентификатор игры,
+// непустой runId, размер списков), а содержимое трасс и ответов судит общий
+// модуль worker/src/shared/arcade.ts — тот же, что играет в браузере. Награда
+// начисляется только за засчитанный сервером результат.
+
+/** Список чисел из JSON: режем по максимуму и приводим к числам; мусор удаляет сам модуль. */
+function numberList(raw: unknown, cap: number): number[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.slice(0, cap).map((v) => Number(v));
+}
+
+/** Трасса снайпера: {t,x,y}; кривые поля превращаются в NaN и отсекаются на проверке. */
+function shotList(raw: unknown, cap: number): { t: number; x: number; y: number }[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.slice(0, cap).map((item) => {
+    const o = (item ?? {}) as { t?: unknown; x?: unknown; y?: unknown };
+    return { t: Number(o.t), x: Number(o.x), y: Number(o.y) };
+  });
+}
+
+export async function arcade(env: Env, a: AuthContext): Promise<Response> {
+  return json(await world(env, a).getArcade(a.userId, await isPremium(env, a)));
+}
+
+export async function arcadeStart(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  const body = await readJsonSoft(request);
+  const game = typeof body.game === 'string' ? body.game : '';
+  // Список игр знает общий модуль: без этого сюда можно было бы прислать что
+  // угодно и получить 500 внутри транзакции.
+  if (!ARCADE_IDS.includes(game as (typeof ARCADE_IDS)[number])) throw new ApiError(400, 'bad_game');
+  const r = await world(env, a).startArcade(a.userId, idemKey(request), game, await isPremium(env, a));
+  if (!r.runId) return json({ error: r.error ?? 'daily_limit', attempts: r.attempts }, 429);
+  return json(r);
+}
+
+export async function arcadeFinish(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  const body = await readJson(request);
+  const runId = typeof body.runId === 'string' ? body.runId : '';
+  if (!runId) throw new ApiError(400, 'bad_run');
+  const input: { runId: string } & ArcadeInput = { runId };
+  const moves = numberList(body.moves, INPUT_MAX);
+  if (moves) input.moves = moves;
+  const answers = numberList(body.answers, 81);
+  if (answers) input.answers = answers;
+  const presses = numberList(body.presses, INPUT_MAX);
+  if (presses) input.presses = presses;
+  const taps = numberList(body.taps, INPUT_MAX);
+  if (taps) input.taps = taps;
+  const axis = numberList(body.axis, INPUT_MAX);
+  if (axis) input.axis = axis;
+  const dirs = numberList(body.dirs, INPUT_MAX);
+  if (dirs) input.dirs = dirs;
+  const shots = shotList(body.shots, INPUT_MAX);
+  if (shots) input.shots = shots;
+  if (body.stepMs !== undefined) input.stepMs = Number(body.stepMs);
+  const result = await world(env, a).finishArcade(a.userId, idemKey(request), input, await isPremium(env, a));
+  if (!result.ok) {
+    const status = result.error === 'run_not_found' ? 404 : 409;
+    return json(result, status);
+  }
+  return json(result);
+}
+
 // limit приходит строкой. Битое значение раньше уходило в SQL как NaN и на D1 давало 500.
 export function parseLimit(raw: string | null, fallback = 30): number {
   if (raw === null || raw.trim() === '') return fallback;
@@ -134,7 +221,14 @@ export async function season(env: Env, a: AuthContext): Promise<Response> {
 }
 
 // Idempotency-Key создаёт клиент один раз на действие и хранит до ответа. Суммы клиент не передаёт.
+// Claim — бесплатный кран, поэтому перед начислением игрок подтверждает, что он
+// человек (Turnstile, если секрет настроен). Тело читаем мягко: старые клиенты
+// умели слать пустой POST, и отсутствие токена они должны увидеть как
+// turnstile_required, а не как 400 на парсинге.
 export async function claim(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  // readJsonSoft: тело больше 16 КиБ отсекается до парсинга.
+  const body = await readJsonSoft(request);
+  await checkTurnstile(env, request, body);
   const key = idemKey(request);
   const r = await world(env, a).claim(a.userId, key);
   // Никаких полей, меняющихся от вызова к вызову: повтор с тем же ключом должен вернуть байт-в-байт тот же ответ.
@@ -304,6 +398,41 @@ export async function referralApply(request: Request, env: Env, a: AuthContext):
 }
 
 // ── Гараж (этап 14) ──────────────────────────────────────────────────────────
+// Боксы: чтение таймеров и открытие. Открытие идёт через общий `idemKey`:
+// двойной клик не снимет ASTRA дважды.
+export async function boxes(env: Env, a: AuthContext): Promise<Response> {
+  return json(await world(env, a).getBoxes(a.userId));
+}
+
+export async function boxOpen(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  const body = await readJson(request);
+  const box = typeof body.box === 'string' ? body.box : '';
+  if (!box) throw new ApiError(400, 'bad_box');
+  // Проверка на «человека» нужна только бесплатным боксам: платный и так
+  // отбирает ASTRA, а скрипту незачем платить. Неизвестный id проверяет мир —
+  // здесь он просто не попадает под шлюз.
+  if (isBoxId(box) && BOXES[box].price === 0) await checkTurnstile(env, request, body);
+  return json(await world(env, a).openBox(a.userId, idemKey(request), box));
+}
+
+// ── Авиазвено (этап 6) ──────────────────────────────────────────────────────
+// Полка и патруль. Патруль ничего не начисляет в экономику: он возвращает либо
+// машину, либо пустоту, и только через claim — как рейс, а не по таймеру.
+export async function planes(env: Env, a: AuthContext): Promise<Response> {
+  return json(await world(env, a).getPlanes(a.userId));
+}
+
+export async function planePatrolStart(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  const body = await readJson(request);
+  const plane = typeof body.plane === 'string' ? body.plane : '';
+  if (!plane) throw new ApiError(400, 'bad_plane');
+  return json(await world(env, a).startPatrol(a.userId, idemKey(request), plane));
+}
+
+export async function planePatrolClaim(request: Request, env: Env, a: AuthContext): Promise<Response> {
+  return json(await world(env, a).claimPatrol(a.userId, idemKey(request)));
+}
+
 export async function garage(env: Env, a: AuthContext): Promise<Response> {
   return json(await world(env, a).getGarage(a.userId, await isPremium(env, a)));
 }

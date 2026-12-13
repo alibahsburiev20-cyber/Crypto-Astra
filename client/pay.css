@@ -22,6 +22,33 @@
   font-size: 0.85rem;
 }
 
+/* Кнопки сетей: выбор «куда слать USDC». Отличаются от .pay-flag тем, что
+   нажимаются, и тем, что неактивная сеть обязана быть видна, а не спрятана. */
+.pay-chains {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0 4px;
+}
+
+.pay-chain {
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.pay-chain[disabled] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.pay-chain.is-active,
+.pay-chain[aria-pressed='true'] {
+  border-color: rgba(120, 170, 255, 0.6);
+  background: rgba(120, 170, 255, 0.16);
+}
+
 .pay-wallet {
   padding: 20px;
   border-radius: 18px;
@@ -161,7 +188,63 @@
 .pay-address.is-ready { border-style: solid; border-color: rgba(143, 230, 255, 0.55); color: #bff3ff; }
 .pay-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 
+/* QR и ссылка на эксплорер: адрес нужно уметь проверить НЕ глядя на наш сайт,
+   поэтому картинка и ссылка стоят рядом с адресом, а не «где-то внизу». */
+.pay-qr { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.pay-qr img {
+  display: block;
+  width: 184px;
+  height: 184px;
+  background: #fff;
+  border-radius: 12px;
+  padding: 6px;
+  image-rendering: pixelated;
+}
+.pay-qr-side { display: flex; flex-direction: column; gap: 8px; max-width: 32ch; }
+.pay-qr-link { align-self: flex-start; text-decoration: none; }
+.pay-tx-link { margin-left: 8px; font-size: 12px; }
+
 /* Переключатель языка: маленький, но с нормальной площадью нажатия. */
 .lang-switch { display: inline-flex; gap: 4px; margin-left: 6px; }
 .lang-btn { padding: 4px 8px; min-height: 32px; font-size: 11px; letter-spacing: .04em; }
 .lang-btn.is-active { border-color: rgba(143, 230, 255, .6); color: #bff3ff; }
+
+/* Пополнение: рядом всегда видны токен и сеть из серверной конфигурации. */
+.pay-method {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 12px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(143, 230, 255, .22);
+  border-radius: 14px;
+  background: rgba(10, 18, 36, .65);
+}
+.pay-method-token,
+.pay-method-network {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.pay-method-token img,
+.pay-network-icon {
+  display: block;
+  flex: none;
+  object-fit: contain;
+  image-rendering: auto;
+}
+.pay-method-token b { font-size: 13px; }
+.pay-method-arrow { color: var(--muted); font-size: 11px; }
+.pay-method-network { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.pay-chain { display: inline-flex; align-items: center; gap: 7px; }
+.pay-chain .pay-network-icon { width: 18px; height: 18px; }
+.pay-embedded-toolbar { display: flex; justify-content: flex-end; margin: 0 0 8px; }
+.game-embedded.landing { max-width: none; margin: 0; padding: 0; }
+.game-embedded .pay-section { margin-top: 26px; }
+.game-embedded .landing-section { padding-top: 22px; }
+.pool-refresh { align-self: flex-start; font-size: 11px; padding: 6px 10px; }
+.pool-flags .pool-refresh { margin-left: auto; }

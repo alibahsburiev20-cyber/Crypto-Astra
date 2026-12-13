@@ -2,6 +2,8 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../env';
 import { runDueJobs } from './jobs';
 import { autoClaim, claim, type ClaimResult } from './modules/claim';
+import { boxesHistory, boxesView, openBox } from './modules/boxes';
+import { claimPatrol, planesView, startPatrol } from './modules/planes';
 import { startCraft } from './modules/crafting';
 import { cancelExpedition, chooseExpeditionEvent, startExpedition } from './modules/expeditions';
 import { createPlayer } from './modules/players';
@@ -21,15 +23,22 @@ import { buySlot, garageView } from './modules/garage';
 import {
   clearIdentity, ownIdentity, setCallsign, setStyle, syncPremium, type StyleAllowance, type StyleValue,
 } from './modules/identity';
-import { adminSummary, grantAstra, setFrozen } from './modules/adminWorld';
+import { adminPlayerInfo, adminSummary, grantAstra, setFrozen } from './modules/adminWorld';
 import { buyLot, cancelLot, createLot, marketView, type CreateLotInput } from './modules/market';
 import { buyFuel, repairShip } from './modules/upkeep';
 import {
   finishRun, minigameBrief, minigameView, startRun, type FinishResult, type StartResult,
 } from './modules/minigame';
+import {
+  arcadeBrief, arcadeView, finishArcade, startArcade,
+  type ArcadeFinish, type ArcadeStart,
+} from './modules/arcade';
+import type { ArcadeInput } from '../shared/arcade';
 import { verifyLedger, type LedgerReport } from './ledger';
-import { backfillProgressLedger, backfillResourceLedger, migrateLegacyExpeditions, migratePassClaimsSeason } from './migrate';
-import { nextAlarmAt } from './scheduler';
+import {
+  backfillProgressLedger, backfillResourceLedger, catchUpXpFromPoints, migrateLegacyExpeditions, migratePassClaimsSeason,
+} from './migrate';
+import { decideWakeAt, nextCriticalAt, nextMaintenanceAt } from './scheduler';
 import { WORLD_SCHEMA } from './schema';
 
 // Один мир = один объект. Запросы обрабатываются по одному, а каждое действие
@@ -37,6 +46,14 @@ import { WORLD_SCHEMA } from './schema';
 // Внешних вызовов (fetch, await) внутри транзакции быть не должно.
 export class World extends DurableObject<Env> {
   private sql: SqlStorage;
+  /**
+   * Когда сюда последний раз приходил игрок (в памяти объекта).
+   *
+   * Хранить это в D1 или в meta нельзя: лишняя запись на каждый запрос съест
+   * суточный лимит записей. После вытеснения объекта значение обнуляется — и это
+   * правильно: если объекта не было в памяти, будить его лишний раз незачем.
+   */
+  private lastSeen = 0;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -48,6 +65,8 @@ export class World extends DurableObject<Env> {
         migratePassClaimsSeason(this.sql);
         backfillResourceLedger(this.sql, Date.now());
         backfillProgressLedger(this.sql, Date.now());
+        // Опыт за все активности + пересборка кэша уровня (этап 6, правка баланса).
+        catchUpXpFromPoints(this.sql, Date.now());
       });
     });
   }
@@ -63,12 +82,13 @@ export class World extends DurableObject<Env> {
     return this.ctx.storage.transactionSync(() => claim(this.sql, playerId, idemKey, Date.now()));
   }
 
-  async getState(playerId: string, premium = false) {
+  async getState(playerId: string, premium = false, shipId: string | null = null) {
     const now = Date.now();
+    this.lastSeen = now;
     const state = this.ctx.storage.transactionSync(() => {
       // Premium забирает готовый бонус сам: игрок не должен помнить про кнопку.
       const claimed = premium ? autoClaim(this.sql, playerId, now) : null;
-      const built = buildState(this.sql, playerId, now, premium);
+      const built = buildState(this.sql, playerId, now, premium, shipId);
       return claimed?.ok
         ? { ...built, autoClaimed: { astra: claimed.reward, nextClaimAt: claimed.nextClaimAt } }
         : { ...built, autoClaimed: null };
@@ -82,6 +102,40 @@ export class World extends DurableObject<Env> {
     const result = this.ctx.storage.transactionSync(() => startCraft(this.sql, playerId, idemKey, recipeId, now));
     await this.arm();
     return result;
+  }
+
+  // Боксы: чтение таймеров и открытие. Открытие — транзакция, поэтому ASTRA и
+  // ресурсы не могут разъехаться даже при падении между шагами.
+  getBoxes(playerId: string) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => ({
+      ...boxesView(this.sql, playerId, now),
+      history: boxesHistory(this.sql, playerId, 5),
+    }));
+  }
+
+  async openBox(playerId: string, idemKey: string, boxId: string) {
+    const now = Date.now();
+    const result = this.ctx.storage.transactionSync(() => openBox(this.sql, playerId, idemKey, boxId, now));
+    await this.arm();
+    return result;
+  }
+
+  // Авиазвено: полка и патруль. Патруль — транзакция без наград в экономике,
+  // поэтому планировщик будить не нужно: результат забирает сам игрок.
+  getPlanes(playerId: string) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => planesView(this.sql, playerId, now));
+  }
+
+  async startPatrol(playerId: string, idemKey: string, planeId: string) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => startPatrol(this.sql, playerId, idemKey, planeId, now));
+  }
+
+  async claimPatrol(playerId: string, idemKey: string) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => claimPatrol(this.sql, playerId, idemKey, now));
   }
 
   async installModule(playerId: string, idemKey: string, body: { shipId: string; module: string }) {
@@ -113,6 +167,11 @@ export class World extends DurableObject<Env> {
   // ── Админка мира (этап 15) ─────────────────────────────────────────────────
   adminWorld() {
     return this.ctx.storage.transactionSync(() => adminSummary(this.sql));
+  }
+
+  /** Карточка игрока для админки: монеты, очки, корабли, заморозка мира. */
+  adminPlayer(playerId: string) {
+    return this.ctx.storage.transactionSync(() => adminPlayerInfo(this.sql, playerId, Date.now()));
   }
 
   setFrozen(frozen: boolean) {
@@ -177,6 +236,34 @@ export class World extends DurableObject<Env> {
 
   minigameSummary(playerId: string, now: number, premium: boolean) {
     return minigameBrief(this.sql, playerId, now, premium);
+  }
+
+  // ── Аркада (этап 18) ───────────────────────────────────────────────────────
+  // Десять игр, один пул попыток и один набор правил: результат считается
+  // здесь, а не в браузере. ASTRA не начисляется вовсе — только опыт и медали.
+  getArcade(playerId: string, premium: boolean) {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => arcadeView(this.sql, playerId, now, premium));
+  }
+
+  async startArcade(playerId: string, idemKey: string, game: string, premium: boolean): Promise<ArcadeStart> {
+    const now = Date.now();
+    const result = this.ctx.storage.transactionSync(() => startArcade(this.sql, playerId, idemKey, game, now, premium));
+    await this.arm();
+    return result;
+  }
+
+  async finishArcade(
+    playerId: string, idemKey: string, body: { runId: string } & ArcadeInput, premium: boolean,
+  ): Promise<ArcadeFinish> {
+    const now = Date.now();
+    const result = this.ctx.storage.transactionSync(() => finishArcade(this.sql, playerId, idemKey, body, now, premium));
+    await this.arm();
+    return result;
+  }
+
+  arcadeSummary(playerId: string, now: number, premium: boolean) {
+    return arcadeBrief(this.sql, playerId, now, premium);
   }
 
   // ── Социальное (этап 4) ────────────────────────────────────────────────────
@@ -368,7 +455,8 @@ export class World extends DurableObject<Env> {
 
   async poke(): Promise<{ ran: number }> {
     const ran = runDueJobs(this.sql, Date.now(), (fn) => this.ctx.storage.transactionSync(fn));
-    await this.arm();
+    // Это cron, а не игрок: активность не отмечаем, иначе мир никогда не уснёт.
+    await this.arm(false);
     return { ran };
   }
 
@@ -376,8 +464,11 @@ export class World extends DurableObject<Env> {
     await this.poke();
   }
 
-  private async arm(): Promise<void> {
-    const target = nextAlarmAt(this.sql);
+  private async arm(touched = true): Promise<void> {
+    const now = Date.now();
+    if (touched) this.lastSeen = now;
+    // В тишине служебные задачи не будят мир: их догонит часовой cron.
+    const target = decideWakeAt(now, this.lastSeen, nextCriticalAt(this.sql), nextMaintenanceAt(this.sql));
     if (target === null) {
       try { await this.ctx.storage.deleteAlarm(); } catch { /* будильника не было */ }
       return;

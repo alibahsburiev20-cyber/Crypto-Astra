@@ -1,6 +1,25 @@
 /*
-  Content-Security-Policy: default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' data:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
+  Content-Security-Policy: default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self'; img-src 'self' data:; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'; upgrade-insecure-requests
   X-Content-Type-Options: nosniff
   X-Frame-Options: DENY
   Referrer-Policy: same-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=(), accelerometer=(), gyroscope=(), magnetometer=(), fullscreen=(), wallpaper=(), idle-detection=()
+  Cross-Origin-Resource-Policy: same-origin
+  Cross-Origin-Opener-Policy: same-origin
+  X-Permitted-Cross-Domain-Policies: none
   Strict-Transport-Security: max-age=31536000
+
+# Денежные страницы закрываем от индексирования заголовком — на стороне Worker
+# это делает `staticResponse`, здесь та же политика для Pages. Зеркало
+# проверяется тестом attackSurface.test.ts.
+#
+# Важно: Assets канонализует адрес — `/pay.html` отвечает 307 на `/pay`, и
+# заголовок с `.html`-пути доезжает только до редиректа. Итоговый ответ (200 на
+# `/pay`) индексирующий робот читает уже без него, поэтому закрыты оба написания.
+/pay.html
+/pay
+  X-Robots-Tag: noindex
+
+/admin.html
+/admin
+  X-Robots-Tag: noindex

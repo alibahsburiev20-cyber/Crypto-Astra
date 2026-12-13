@@ -1,6 +1,6 @@
 import { applyDelta } from '../balances';
 import { ApiError } from '../errors';
-import { verifyLedger } from '../ledger';
+import { verifyNow } from '../ledger';
 import { isFrozen, verifyStatus } from './maintenance';
 import { playerExists } from './players';
 import { publicIdentity } from './identity';
@@ -23,6 +23,15 @@ export interface AdminSummary {
     ships: number; created_at: number;
   }[];
 }
+/** Таблицы, которые админский отчёт умеет считать. */
+export type AdminTable = 'players' | 'ships' | 'expeditions';
+
+const ADMIN_TABLES: readonly AdminTable[] = ['players', 'ships', 'expeditions'];
+
+export function isCountableTable(name: string): name is AdminTable {
+  return (ADMIN_TABLES as readonly string[]).includes(name);
+}
+
 
 export function adminSummary(sql: SqlStorage, limit = 50, now = Date.now()): AdminSummary {
   const players = sql.exec(
@@ -47,11 +56,21 @@ export function adminSummary(sql: SqlStorage, limit = 50, now = Date.now()): Adm
     const row = sql.exec('SELECT COALESCE(SUM(amount), 0) AS s FROM balances WHERE asset = ?', asset).toArray()[0];
     return row ? Number(row.s) : 0;
   };
-  const count = (table: string): number => {
+  // Только перечислимые таблицы и только по имени из белого списка. Строка
+  // запроса собирается подстановкой, поэтому любое имя «извне» здесь запрещено:
+  // иначе админский отчёт стал бы точкой SQL-инъекции.
+  const count = (table: AdminTable): number => {
+    // До input здесь дойти не может, но проверка оставлена намеренно: функция
+    // собирает SQL подстановкой, и следующая правка обязана споткнуться об
+    // исключение, а не об молчаливую инъекцию.
+    if (!isCountableTable(table)) throw new Error(`admin: table not countable: ${table}`);
     const row = sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0];
     return row ? Number(row.n) : 0;
   };
-  const report = verifyLedger(sql);
+  // Быстрая форма: суммы по всему журналу (в SQLite) и хеш-цепочка хвоста.
+  // Полную перепроверку от генезиса делает cron раз в неделю — экран оператора
+  // не должен стоить мира тем дороже, чем дольше живёт сезон.
+  const report = verifyNow(sql);
 
   return {
     frozen: isFrozen(sql),
@@ -69,6 +88,42 @@ export function adminSummary(sql: SqlStorage, limit = 50, now = Date.now()): Adm
       adventures: count('expeditions'),
     },
     players,
+  };
+}
+
+export interface AdminPlayerInfo {
+  id: string; label: string; level: number; xp: number; astra: number; points: number;
+  ships: number; frozen: boolean;
+}
+
+/**
+ * Карточка одного игрока в мире — для админки.
+ *
+ * Отдельная короткая функция вместо `adminSummary(50)` с поиском по списку:
+ * «сколько у него монет» надо знать про ЛЮБОГО игрока, а не про первых пятидесяти
+ * по дате регистрации. Иначе карточка последнего новичка выглядела бы как «в
+ * мире его нет», и по этой ложной кнопка «закрыть аккаунт» была бы доступной
+ * без учёта монет.
+ */
+export function adminPlayerInfo(sql: SqlStorage, playerId: string, now = Date.now()): AdminPlayerInfo {
+  if (!playerExists(sql, playerId)) throw new ApiError(404, 'player_not_found');
+  const row = sql.exec(
+    `SELECT p.level AS level, p.xp AS xp,
+            COALESCE((SELECT amount FROM balances WHERE player_id = p.id AND asset = 'astra'), 0) AS astra,
+            COALESCE((SELECT amount FROM balances WHERE player_id = p.id AND asset = 'points'), 0) AS points,
+            (SELECT COUNT(*) FROM ships WHERE player_id = p.id) AS ships
+       FROM players p WHERE p.id = ?`,
+    playerId,
+  ).toArray()[0];
+  return {
+    id: playerId,
+    label: publicIdentity(sql, playerId, now).label,
+    level: Number(row?.level ?? 0),
+    xp: Number(row?.xp ?? 0),
+    astra: Number(row?.astra ?? 0),
+    points: Number(row?.points ?? 0),
+    ships: Number(row?.ships ?? 0),
+    frozen: isFrozen(sql),
   };
 }
 

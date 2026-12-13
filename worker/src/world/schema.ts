@@ -172,6 +172,59 @@ export const WORLD_SCHEMA: string[] = [
      player_id TEXT NOT NULL, level INTEGER NOT NULL, season_id TEXT NOT NULL,
      claimed_at INTEGER NOT NULL,
      PRIMARY KEY (player_id, level, season_id))`,
+  // Боксы (этап 5). `box_state` — таймеры бесплатных, `box_opens` — журнал
+  // открытий с seed: по нему видно, что выпало и можно ли это перепроверить.
+  `CREATE TABLE IF NOT EXISTS box_state (
+     player_id TEXT NOT NULL REFERENCES players (id), box TEXT NOT NULL,
+     last_open_at INTEGER NOT NULL, opens INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (player_id, box))`,
+  `CREATE TABLE IF NOT EXISTS box_opens (
+     id TEXT PRIMARY KEY, player_id TEXT NOT NULL REFERENCES players (id), box TEXT NOT NULL,
+     seed TEXT NOT NULL, cost INTEGER NOT NULL, drops_json TEXT NOT NULL, created_at INTEGER NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS idx_box_opens_player ON box_opens (player_id, created_at)`,
+  // Авиазвено (этап 6). Коллекция машин из боксов: ни ячеек гаража, ни рейсов,
+  // ни ASTRA. Хранится только счётчик, чтобы дубликаты не сгорали.
+  `CREATE TABLE IF NOT EXISTS player_planes (
+     player_id TEXT NOT NULL REFERENCES players (id), plane TEXT NOT NULL,
+     count INTEGER NOT NULL DEFAULT 1 CHECK (count > 0),
+     first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+     PRIMARY KEY (player_id, plane))`,
+  `CREATE INDEX IF NOT EXISTS idx_player_planes_player ON player_planes (player_id)`,
+  // Патрули звена (этап 6): seed хранится, чтобы находку можно было перепроверить.
+  // Награды (ресурсы и опыт за вылет) начисляются при сдаче и живут в `ledger`;
+  // в этой таблице — только полёт и его итог, поэтому строка не меняется после
+  // возвращения борта.
+  `CREATE TABLE IF NOT EXISTS plane_patrols (
+     id TEXT PRIMARY KEY, player_id TEXT NOT NULL REFERENCES players (id), plane TEXT NOT NULL,
+     seed TEXT NOT NULL, started_at INTEGER NOT NULL, ends_at INTEGER NOT NULL,
+     status TEXT NOT NULL DEFAULT 'flying' CHECK (status IN ('flying', 'done')),
+     found TEXT, claimed_at INTEGER)`,
+  `CREATE INDEX IF NOT EXISTS idx_plane_patrols_player ON plane_patrols (player_id, status)`,
+  // Аркада (этап 18): десять мини-игр. Зерно забега хранится — счёт считается
+  // сервером из зерна и трассы, поэтому строку можно пересчитать и наказать
+  // подлог. ASTRA аркада не выдаёт никогда: награда — опыт и медали-факты.
+  `CREATE TABLE IF NOT EXISTS arcade_runs (
+     id TEXT PRIMARY KEY, player_id TEXT NOT NULL REFERENCES players (id),
+     game TEXT NOT NULL CHECK (game IN ('maze', 'sudoku', 'memory', 'sequence', 'reaction',
+       'runner', 'breakout', 'snake', 'aim', 'catch')),
+     seed INTEGER NOT NULL, started_at INTEGER NOT NULL, ends_at INTEGER NOT NULL,
+     status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'finished', 'expired')),
+     score INTEGER NOT NULL DEFAULT 0 CHECK (score >= 0 AND score <= 600),
+     win INTEGER NOT NULL DEFAULT 0 CHECK (win IN (0, 1)),
+     detail TEXT NOT NULL DEFAULT '{}', xp INTEGER NOT NULL DEFAULT 0 CHECK (xp >= 0))`,
+  `CREATE INDEX IF NOT EXISTS idx_arcade_runs_player ON arcade_runs (player_id, status)`,
+  `CREATE INDEX IF NOT EXISTS idx_arcade_runs_score ON arcade_runs (status, win, score)`,
+  // Суточный счётчик: попытки, победы и выданный опыт. Отказ «попыток нет» при
+  // этом не запоминается, поэтому через сутки запрос пройдёт с тем же ключом.
+  `CREATE TABLE IF NOT EXISTS arcade_daily (
+     player_id TEXT NOT NULL REFERENCES players (id), day INTEGER NOT NULL,
+     runs INTEGER NOT NULL DEFAULT 0 CHECK (runs >= 0),
+     wins INTEGER NOT NULL DEFAULT 0 CHECK (wins >= 0),
+     xp INTEGER NOT NULL DEFAULT 0 CHECK (xp >= 0),
+     PRIMARY KEY (player_id, day))`,
+  `CREATE TABLE IF NOT EXISTS arcade_awards (
+     player_id TEXT NOT NULL REFERENCES players (id), award TEXT NOT NULL, at INTEGER NOT NULL,
+     PRIMARY KEY (player_id, award))`,
   `CREATE TRIGGER IF NOT EXISTS ledger_no_update BEFORE UPDATE ON ledger
      BEGIN SELECT RAISE(ABORT, 'ledger is append-only'); END`,
   `CREATE TRIGGER IF NOT EXISTS ledger_no_delete BEFORE DELETE ON ledger

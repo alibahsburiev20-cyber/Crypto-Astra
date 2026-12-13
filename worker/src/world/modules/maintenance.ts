@@ -1,10 +1,10 @@
 import { FUEL_REGEN_MS, utcDay } from '../../shared/constants';
-import { MODULES, SHIPS, type ShipType } from '../../shared/gameData';
+import { MODULES, SHIPS, TANK_MODULES, type ModuleId, type ShipType } from '../../shared/gameData';
 import { applyDelta, getBalance } from '../balances';
 import { ApiError } from '../errors';
 import { cleanupIdempotency } from '../idempotency';
 import { appendLedger } from '../ledger';
-import { verifyLedger } from '../ledger';
+import { LEDGER_TAIL_KEY, VERIFY_HASH_KEY, VERIFY_SEQ_KEY, verifyLedger, verifyNow, verifyWatermark } from '../ledger';
 import { enqueue, playerPayload } from '../scheduler';
 import { ensureSeasonJobs } from './season';
 
@@ -47,22 +47,36 @@ export function verifyStreak(checks: { day: number; ok: boolean }[], today: numb
 }
 
 export function fuelCap(sql: SqlStorage, playerId: string): number {
-  // Бак считается по лучшему кораблю флота. Топливная система расширяет бак
-  // своего корабля, поэтому уровень читается вместе с типом.
+  // Бак считается по лучшему кораблю флота. Топливная система и контур
+  // охлаждения расширяют бак своего корабля, поэтому модули читаются вместе с
+  // типом: два модуля на одном корпусе дают сумму обоих.
+  // Порядок параметров = порядок вопросов в SQL: сначала список модулей, потом
+  // игрок. Переставить их местами — и бак молча станет нулевым.
   const rows = sql.exec(
-    `SELECT s.type AS type,
-            COALESCE((SELECT level FROM ship_modules m WHERE m.ship_id = s.id AND m.module = 'fuel_system'), 0) AS tank_level
-       FROM ships s WHERE s.player_id = ?`,
-    playerId,
+    `SELECT s.id AS id, s.type AS type, m.module AS module, m.level AS level
+       FROM ships s
+       LEFT JOIN ship_modules m ON m.ship_id = s.id AND m.module IN (${TANK_MODULES.map(() => '?').join(', ')})
+      WHERE s.player_id = ?`,
+    ...TANK_MODULES, playerId,
   ).toArray();
-  let cap = 0;
+  // Бонус считаем по каждому модулю отдельно: у них разные perLevel, и правка
+  // формулы не должна требовать миграции.
+  const bonus = new Map<string, number>();
+  const types = new Map<string, ShipType>();
   for (const row of rows) {
-    const def = SHIPS[String(row.type) as ShipType];
+    const shipId = String(row.id);
+    types.set(shipId, String(row.type) as ShipType);
+    const def = row.module == null ? null : MODULES[String(row.module) as ModuleId];
     if (!def) continue;
-    const bonus = Number(row.tank_level) * MODULES.fuel_system.perLevel;
-    cap = Math.max(cap, def.tank + bonus);
+    bonus.set(shipId, (bonus.get(shipId) ?? 0) + Number(row.level) * def.perLevel);
   }
-  return cap;
+  let cap = 0;
+  for (const [shipId, type] of types) {
+    const ship = SHIPS[type];
+    if (!ship) continue;
+    cap = Math.max(cap, ship.tank + (bonus.get(shipId) ?? 0));
+  }
+  return Math.floor(cap);
 }
 
 interface Daily { expeditions: number; fuelBought: number; pointsGained: number }
@@ -127,6 +141,9 @@ export function getResource(sql: SqlStorage, playerId: string, resource: string)
   return r.length ? Number(r[0].amount) : 0;
 }
 
+/** Как часто сверяем журнал мира. Минута-в-минуту не нужно, час — достаточно. */
+export const VERIFY_INTERVAL_MS = 60 * 60 * 1000;
+
 export function addResource(sql: SqlStorage, playerId: string, resource: string, amount: number, now: number, sourceRef?: string): void {
   if (amount <= 0) return;
   applyResourceDelta(sql, { playerId, resource, delta: amount, reason: 'resource_gain', sourceRef: sourceRef ?? null }, now);
@@ -144,7 +161,14 @@ export function regenPlan(runAt: number, now: number, have: number, cap: number)
 
 export function ensureMaintenance(sql: SqlStorage, now: number): void {
   const has = (kind: string) => sql.exec(`SELECT 1 FROM jobs WHERE kind = ? AND status = 'pending' LIMIT 1`, kind).toArray().length > 0;
-  if (!has('ledger_verify')) enqueue(sql, 'ledger_verify', now + 5 * 60 * 1000, {});
+  if (!has('ledger_verify')) {
+    // Первую сверку делаем скоро: так ошибка в свежем мире видна в тот же день.
+    // Дальше — раз в час: полный пересчёт журнала на каждом шаге не нужен, а
+    // каждое пробуждение мира стоит времени Durable Object.
+    const last = sql.exec(`SELECT value FROM meta WHERE key = 'last_verify_at'`).toArray()[0]?.value;
+    const everVerified = Number(last ?? 0) > 0;
+    enqueue(sql, 'ledger_verify', now + (everVerified ? VERIFY_INTERVAL_MS : 5 * 60 * 1000), {});
+  }
   if (!has('idem_cleanup')) enqueue(sql, 'idem_cleanup', now + 24 * 60 * 60 * 1000, {});
   ensureSeasonJobs(sql, now);
   const players = sql.exec('SELECT id FROM players').toArray();
@@ -174,27 +198,86 @@ export function runFuelRegen(sql: SqlStorage, playerId: string, scheduledAt: num
   enqueue(sql, 'fuel_regen', plan.nextAt, { playerId });
 }
 
-export function runLedgerVerify(sql: SqlStorage, now: number): void {
-  const report = verifyLedger(sql);
-  const set = (key: string, value: string) => sql.exec(
+
+/**
+ * Как часто делать полную перепроверку от генезиса.
+ *
+ * Часовой прогон — быстрый: суммы целиком и хеш-цепочка только нового. Раз в
+ * неделю мир всё-таки перечитывает журнал от первой строки, чтобы «тихая»
+ * подмена старой записи не осталась живой навсегда. Между этими прогонами
+ * подделку выдают расхождение сумм и счётчики строк.
+ */
+export const FULL_VERIFY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+
+function metaGet(sql: SqlStorage, key: string): string | null {
+  const row = sql.exec('SELECT value FROM meta WHERE key = ?', key).toArray()[0];
+  return row === undefined ? null : String(row.value);
+}
+
+export function setMeta(sql: SqlStorage, key: string, value: string): void {
+  sql.exec(
     `INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`,
     key, value,
   );
-  set('last_verify_at', String(now));
-  set('last_verify_ok', report.ok ? '1' : '0');
+}
+
+export function runLedgerVerify(sql: SqlStorage, now: number): void {
+  const lastFull = Number(metaGet(sql, 'ledger_verify_full_at') ?? 0);
+  // Первая сверка (или мир без отметки) — всегда полная: нечего ещё и ускорять.
+  const full = !verifyWatermark(sql) || now - lastFull >= FULL_VERIFY_INTERVAL_MS;
+  const report = full ? verifyLedger(sql) : verifyNow(sql);
+
+  setMeta(sql, 'last_verify_at', String(now));
+  setMeta(sql, 'last_verify_ok', report.ok ? '1' : '0');
+  if (full) setMeta(sql, 'ledger_verify_full_at', String(now));
   sql.exec(
     `INSERT INTO ledger_checks (day, at, ok) VALUES (?, ?, ?)
      ON CONFLICT (day) DO UPDATE SET at = excluded.at, ok = excluded.ok`,
     utcDay(now), now, report.ok ? 1 : 0,
   );
-  set('frozen', report.ok ? '0' : '1');
-  if (!report.ok) set('frozen_seq', String(report.brokenAtSeq ?? ''));
-  enqueue(sql, 'ledger_verify', now + 24 * 60 * 60 * 1000, {});
+  if (report.ok) {
+    // Отметку двигаем только при успехе: следующий прогон начнёт отсюда.
+    if (report.head) {
+      setMeta(sql, VERIFY_SEQ_KEY, String(report.head.seq));
+      setMeta(sql, VERIFY_HASH_KEY, report.head.hash);
+    }
+    setMeta(sql, LEDGER_TAIL_KEY, `${report.rows}:${report.head?.seq ?? 0}`);
+    // Голова закреплена: `verifyLedgerFast` сверит с ней следующий прогон.
+    setMeta(sql, 'frozen', '0');
+  } else {
+    setMeta(sql, 'frozen', '1');
+    setMeta(sql, 'frozen_seq', String(report.brokenAtSeq ?? ''));
+  }
+  enqueue(sql, 'ledger_verify', now + VERIFY_INTERVAL_MS, {});
+}
+
+/** Флаги рынка протухают: разбор сделки старше трёх месяцев уже не нужен. */
+export const MARKET_FLAG_TTL_MS = 90 * 24 * 60 * 60 * 1000;
+/** И жёсткий потолок строк: флаг пишется на каждую «крупную» сделку. */
+export const MARKET_FLAG_MAX = 5_000;
+
+/**
+ * Сколько строк `market_flags` осталось после чистки. Наружу — ради теста:
+ * «удалили лишнее» нельзя проверить, не посмотрев в таблицу.
+ */
+export function pruneMarketFlags(sql: SqlStorage, now: number): number {
+  sql.exec('DELETE FROM market_flags WHERE at < ?', now - MARKET_FLAG_TTL_MS);
+  sql.exec(
+    `DELETE FROM market_flags WHERE id NOT IN (
+        SELECT id FROM market_flags ORDER BY at DESC LIMIT ?
+     )`,
+    MARKET_FLAG_MAX,
+  );
+  return Number(sql.exec('SELECT COUNT(*) AS c FROM market_flags').toArray()[0].c);
 }
 
 export function runIdemCleanup(sql: SqlStorage, now: number): void {
   cleanupIdempotency(sql, now);
   sql.exec(`DELETE FROM jobs WHERE status IN ('done', 'failed') AND run_at < ?`, now - 7 * 24 * 60 * 60 * 1000);
+  // Флаги подозрительных сделок пишет каждый крупный или «парный» оборот, и
+  // чистит их больше некому: без этой строки таблица растёт всю жизнь, а
+  // читают её редко и только в админке.
+  pruneMarketFlags(sql, now);
   enqueue(sql, 'idem_cleanup', now + 24 * 60 * 60 * 1000, {});
 }
 

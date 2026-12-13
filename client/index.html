@@ -11,6 +11,7 @@
        и пересоберите клиент: node scripts/embed-client.mjs -->
   <link rel="icon" type="image/png" href="/icons/currency/astra.png">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/pay.css">
 </head>
 <body>
   <div class="stars" aria-hidden="true"></div>
@@ -141,8 +142,8 @@
         <article class="ship-card">
           <img src="/sprites/ships/flagship.png" alt="Flagship" width="128" height="64">
           <h3>Flagship</h3>
-          <p class="ship-stats">трюм 120 · 6 слотов</p>
-          <p class="muted">За ASTRA не продаётся: чертёж и крафт — отдельная цель сезона.</p>
+          <p class="ship-stats">трюм 120 · 6 слотов · дальность 5 секторов</p>
+          <p class="muted">За ASTRA не продаётся: собирается из чертежа. «Чертёж Flagship» — в разделе «Крафт»: квантовая пыль, пустотный кристалл и компоненты 4-го сектора.</p>
         </article>
       </div>
     </section>
@@ -276,11 +277,10 @@
       <form id="auth-form" autocomplete="on">
         <label>Email <input id="email" type="email" required autocomplete="email"></label>
         <label>Пароль (8–128 символов) <input id="password" type="password" required minlength="8" maxlength="128" autocomplete="current-password"></label>
-        <div id="turnstile" class="turnstile" hidden></div>
         <button type="submit" id="auth-submit" class="cta">Зарегистрироваться</button>
         <p id="auth-error" class="error" role="alert"></p>
       </form>
-      <p class="auth-note">ASTRA — внутриигровая валюта. Выплат нет, купить её нельзя.</p>
+      <p class="auth-note">Нужна настоящая почта: одноразовые ящики и выдуманные домены не принимаются. ASTRA — внутриигровая валюта, выплат нет, купить её нельзя.</p>
     </section>
   </div>
 
@@ -324,8 +324,14 @@
         <button type="button" data-view="bonus" class="side-item">
           <img src="/icons/nav/bonus.png" alt="" width="20" height="20">Бонусы
         </button>
+        <button type="button" data-view="boxes" class="side-item">
+          <img src="/icons/nav/boxes.png" alt="" width="20" height="20">Боксы
+        </button>
         <button type="button" data-view="arena" class="side-item">
           <img src="/icons/ui/arena.png" alt="" width="20" height="20">Арена
+        </button>
+        <button type="button" data-view="arcade" class="side-item">
+          <img src="/icons/nav/arcade.png" alt="" width="20" height="20">Аркада
         </button>
         <button type="button" data-view="guild" class="side-item">
           <img src="/icons/nav/guild.png" alt="" width="20" height="20">Команда
@@ -333,13 +339,13 @@
         <button type="button" data-view="ledger" class="side-item">
           <img src="/icons/nav/ledger.png" alt="" width="20" height="20">Журнал
         </button>
-        <p class="side-sep">Вне игры</p>
-        <a class="side-item side-shop" href="/pay.html">
+        <p class="side-sep">Витрина и отчёт</p>
+        <button type="button" data-view="shop" class="side-item side-shop">
           <img src="/icons/nav/pay.png" alt="" width="20" height="20">Магазин
-        </a>
-        <a class="side-item" href="/pool.html">
+        </button>
+        <button type="button" data-view="pool" class="side-item">
           <img src="/icons/nav/pool.png" alt="" width="20" height="20">Astra Pool · отчёт
-        </a>
+        </button>
       </nav>
       <p class="side-foot">ASTRA — внутриигровая валюта. Это не деньги и не токен.</p>
     </aside>
@@ -379,8 +385,11 @@
         <button type="button" data-view="season"><img class="dock-ico" src="/icons/nav/season.png" alt="" width="18" height="18">Сезон</button>
         <button type="button" data-view="missions"><img class="dock-ico" src="/icons/nav/missions.png" alt="" width="18" height="18">Задания</button>
         <button type="button" data-view="bonus"><img class="dock-ico" src="/icons/nav/bonus.png" alt="" width="18" height="18">Бонусы</button>
+        <button type="button" data-view="boxes"><img class="dock-ico" src="/icons/nav/boxes.png" alt="" width="18" height="18">Боксы</button>
         <button type="button" data-view="arena"><img class="dock-ico" src="/icons/ui/arena.png" alt="" width="18" height="18">Арена</button>
-        <button type="button" data-nav="/pay.html"><img class="dock-ico" src="/icons/nav/pay.png" alt="" width="18" height="18">Магазин</button>
+        <button type="button" data-view="arcade"><img class="dock-ico" src="/icons/nav/arcade.png" alt="" width="18" height="18">Аркада</button>
+        <button type="button" data-view="shop"><img class="dock-ico" src="/icons/nav/pay.png" alt="" width="18" height="18">Магазин</button>
+        <button type="button" data-view="pool"><img class="dock-ico" src="/icons/nav/pool.png" alt="" width="18" height="18">Пул</button>
         <button type="button" data-view="guild"><img class="dock-ico" src="/icons/nav/guild.png" alt="" width="18" height="18">Команда</button>
         <button type="button" data-view="wallet"><img class="dock-ico" src="/icons/nav/wallet.png" alt="" width="18" height="18">Кошелёк</button>
         <button type="button" data-view="ledger"><img class="dock-ico" src="/icons/nav/ledger.png" alt="" width="18" height="18">Журнал</button>

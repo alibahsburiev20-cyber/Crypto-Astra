@@ -6,6 +6,8 @@
 #   SIGNER_TOKEN        — случайная строка ≥ 32 символов, та же, что у основного Worker
 #   SIGNER_SEED         — hex-семя для адресов игроков (≥ 32 байта), генерируется один раз
 #   SIGNER_PRIVATE_KEY  — hex приватного ключа горячего кошелька (только для выплат)
+#                         Для BSC это тот же ключ, что и для TRON: адрес 0x…
+#                         вычисляется из него же (keccak от открытого ключа).
 #
 # Ключи НЕ хранятся в репозитории, в D1, в браузере и в [vars].
 
@@ -17,5 +19,39 @@ compatibility_date = "2026-11-01"
 workers_dev = false
 
 [vars]
-# Лимит на одну транзакцию: 100 USDT. Меняется осознанно, вместе с лимитами выплат.
+# Лимит на одну транзакцию: 100 USD-credit. Меняется осознанно, вместе с лимитами выплат.
+# Единица — micro-доллары (1e-6), одинаковая для legacy TRON и EVM-рельсов; число
+# знаков on-chain нормализуется внутри Signer через `pay/units.ts`.
 SIGNER_MAX_TX_MICRO = "100000000"
+
+# --- EVM USDC allowlist ---
+# Mainnet contracts are pinned in signer/src/index.ts. Set these per-chain
+# overrides only for a dedicated testnet deployment; legacy SIGNER_EVM_CONTRACT*
+# variables are intentionally ignored after the USDC migration.
+SIGNER_EVM_USDC_CONTRACT_BNB = ""
+SIGNER_EVM_USDC_CONTRACT_POL = ""
+# Mainnet chains enabled for signing: 56 — BNB Chain, 137 — Polygon PoS.
+# Testnet IDs (97 / 80002) belong in a dedicated testnet Signer configuration.
+SIGNER_EVM_CHAIN_IDS = "56,137"
+
+# Потолок ставки газа — по сети. Polygon стоит 30–100 gwei, и общий лимит в
+# 20 gwei отказывал бы каждой polygon-выплате кодом `gas_price_too_high`;
+# Worker тогда выглядит сломанным, хотя отказ дал Signer. Значение обязано
+# совпадать с `PAY_MAX_GAS_PRICE_WEI` основного Worker'а (или быть выше):
+# лимит только на одной стороне — это гарантированный «не могу заплатить».
+# Пусто = 20 gwei для BNB и 300 gwei для Polygon.
+SIGNER_EVM_MAX_GAS_WEI_BNB = ""
+SIGNER_EVM_MAX_GAS_WEI_POL = "300000000000"
+
+# --- Сбор EVM USDC / legacy TRON USDT с депозитных адресов (sweep) ---
+# Подпись ключом депозитного адреса (семя + индекс). Это операция с чужими
+# деньгами, поэтому по умолчанию выключена и включается отдельно от выплат:
+# `SIGNER_SWEEP_ENABLED = "on"`.
+SIGNER_SWEEP_ENABLED = "off"
+# Единственный разрешённый получатель сбора — наш горячий кошелёк. «Куда увести»
+# не принимается из запроса: иначе скомпрометированный Worker выменял бы подпись
+# на перевод на свой адрес. Должен совпадать с PAY_HOT_ADDRESS основного Worker.
+SIGNER_SWEEP_DESTINATION = ""
+# Потолок одного сбора, USD-credit micro (1000). Выше — отказ: на одном адресе
+# игрока столько лежать не должно, а значит либо чужой адрес, либо ошибка учёта.
+SIGNER_SWEEP_MAX_MICRO = "1000000000"

@@ -1,4 +1,6 @@
 import { CLAIM_INTERVAL_MS, START_ASTRA, START_FUEL, WORLD_CAPACITY } from '../../shared/constants';
+import { STARTER_PLANE } from '../../shared/gameData';
+import { levelFromXp } from './expeditionMath';
 import { applyDelta, getBalance } from '../balances';
 import { ApiError } from '../errors';
 import { ensureMaintenance } from './maintenance';
@@ -25,6 +27,13 @@ export function createPlayer(sql: SqlStorage, playerId: string, now: number): { 
   applyDurability(sql, { playerId, shipId, delta: 100, reason: 'ship_delivery', sourceRef: 'start' }, now);
   applyDelta(sql, { playerId, asset: 'astra', delta: START_ASTRA, reason: 'start_bonus', sourceRef: 'start' }, now);
   applyDelta(sql, { playerId, asset: 'fuel', delta: START_FUEL, reason: 'start_bonus', sourceRef: 'start' }, now);
+  // Стартовая машина звена. Не подарок «на удачу»: без неё патруль не запустить,
+  // и вся летающая часть звена была бы закрыта, пока из бокса что-нибудь упадёт.
+  sql.exec(
+    `INSERT INTO player_planes (player_id, plane, count, first_at, last_at) VALUES (?, ?, 1, ?, ?)
+     ON CONFLICT (player_id, plane) DO NOTHING`,
+    playerId, STARTER_PLANE, now, now,
+  );
   // Код приглашения выдаётся сразу: игрок видит его в разделе «Команда» с первого входа.
   ensureCode(sql, playerId, now);
   ensureMaintenance(sql, now);
@@ -36,7 +45,9 @@ export function getPlayerState(sql: SqlStorage, playerId: string) {
   if (!p.length) throw new ApiError(404, 'player_not_found');
   const c = sql.exec('SELECT last_claim_at FROM claim_state WHERE player_id = ?', playerId).toArray();
   return {
-    id: playerId, level: Number(p[0].level), xp: Number(p[0].xp),
+    // Уровень — производная от опыта (см. playerLevel): иначе клиент и сервер
+    // живут разными числами, пока игрок не завершит очередной рейс.
+    id: playerId, level: levelFromXp(Number(p[0].xp)), xp: Number(p[0].xp),
     balances: {
       astra: getBalance(sql, playerId, 'astra'), fuel: getBalance(sql, playerId, 'fuel'), points: getBalance(sql, playerId, 'points'),
     },

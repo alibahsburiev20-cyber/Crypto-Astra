@@ -1,8 +1,7 @@
-// Публичный отчёт пула (этап 5, срез 5.2). Ничего не считает сам: берёт готовые
-// числа с /pool.json, поэтому подменить суммы в браузере бессмысленно — отчёт
-// пересобирается на сервере из append-only таблицы.
+// Astra Pool is a public, read-only report. It never creates entries or submits
+// contributions/payouts; the server publishes the aggregate at /pool.json.
 
-const $all = (selector) => Array.from(document.querySelectorAll(selector));
+const $all = (root, selector) => Array.from(root.querySelectorAll(selector));
 
 const KIND_LABELS = {
   in: 'Взнос',
@@ -12,18 +11,17 @@ const KIND_LABELS = {
 
 function money(amount, currency) {
   const value = Number(amount) || 0;
-  const fraction = 2;
   try {
     return new Intl.NumberFormat('ru-RU', {
-      style: 'currency', currency, minimumFractionDigits: fraction, maximumFractionDigits: fraction,
+      style: 'currency', currency, minimumFractionDigits: 2, maximumFractionDigits: 2,
     }).format(value / 100);
   } catch {
     return `${(value / 100).toFixed(2)} ${currency}`;
   }
 }
 
-function setText(selector, text) {
-  for (const node of $all(selector)) node.textContent = text;
+function setText(root, selector, text) {
+  for (const node of $all(root, selector)) node.textContent = text;
 }
 
 function totalsFor(report) {
@@ -32,7 +30,7 @@ function totalsFor(report) {
     return { currency: 'EUR', in: 0, prizes: 0, ops: 0, feeReserved: 0, prizeFund: 0, balance: 0 };
   }
   if (list.length === 1) return list[0];
-  // Мультивалютный пул: суммы не складываем, это было бы враньём без курса.
+  // Мультивалютный пул: суммы не складываем без курса.
   return { currency: list[0].currency, multi: list };
 }
 
@@ -45,15 +43,21 @@ function dateText(ts) {
   }
 }
 
-function renderEntries(report) {
-  const body = document.querySelector('[data-pool="entries"]');
+function renderEntries(root, report) {
+  const body = root.querySelector('[data-pool="entries"]');
   const rows = Array.isArray(report.latest) ? report.latest : [];
   if (!body) return;
+  body.replaceChildren();
   if (!rows.length) {
-    body.innerHTML = '<tr><td colspan="4" class="muted">Пока операций нет: пул пуст, взносы не принимаются.</td></tr>';
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.className = 'muted';
+    td.textContent = 'Пока операций нет: пул пуст, взносы не принимаются.';
+    tr.append(td);
+    body.append(tr);
     return;
   }
-  body.innerHTML = '';
   for (const row of rows) {
     const tr = document.createElement('tr');
     const cells = [
@@ -72,58 +76,86 @@ function renderEntries(report) {
   }
 }
 
-function render(report) {
-  const t = totalsFor(report);
-  if (t.multi) {
-    setText('[data-pool="in"]', 'несколько валют');
-    setText('[data-pool="fee"]', '—');
-    setText('[data-pool="fund"]', '—');
-    setText('[data-pool="prizes"]', '—');
-    setText('[data-pool="ops"]', '—');
-    setText('[data-pool="balance"]', t.multi
-      .map((row) => `${money(row.balance, row.currency)}`)
+/** Format and display a server report; all amounts and entries remain server-owned. */
+export function renderPoolReport(root, report) {
+  const totals = totalsFor(report || {});
+  if (totals.multi) {
+    setText(root, '[data-pool="in"]', 'несколько валют');
+    setText(root, '[data-pool="fee"]', '—');
+    setText(root, '[data-pool="fund"]', '—');
+    setText(root, '[data-pool="prizes"]', '—');
+    setText(root, '[data-pool="ops"]', '—');
+    setText(root, '[data-pool="balance"]', totals.multi
+      .map((row) => money(row.balance, row.currency))
       .join(' · '));
   } else {
-    setText('[data-pool="in"]', money(t.in, t.currency));
-    setText('[data-pool="fee"]', money(t.feeReserved, t.currency));
-    setText('[data-pool="fund"]', money(t.prizeFund, t.currency));
-    setText('[data-pool="prizes"]', money(t.prizes, t.currency));
-    setText('[data-pool="ops"]', money(t.ops, t.currency));
-    setText('[data-pool="balance"]', money(t.balance, t.currency));
+    setText(root, '[data-pool="in"]', money(totals.in, totals.currency));
+    setText(root, '[data-pool="fee"]', money(totals.feeReserved, totals.currency));
+    setText(root, '[data-pool="fund"]', money(totals.prizeFund, totals.currency));
+    setText(root, '[data-pool="prizes"]', money(totals.prizes, totals.currency));
+    setText(root, '[data-pool="ops"]', money(totals.ops, totals.currency));
+    setText(root, '[data-pool="balance"]', money(totals.balance, totals.currency));
   }
 
-  const payouts = document.querySelector('[data-pool="payouts"]');
+  const payouts = root.querySelector('[data-pool="payouts"]');
   if (payouts) {
-    payouts.textContent = report.payoutsEnabled
+    payouts.textContent = report?.payoutsEnabled
       ? 'Выплаты игрокам: включены по правилам гейта 4'
       : 'Выплаты игрокам: выключены (до гейта 4)';
-    payouts.classList.toggle('is-on', Boolean(report.payoutsEnabled));
+    payouts.classList.toggle('is-on', Boolean(report?.payoutsEnabled));
   }
 
-  const note = document.querySelector('[data-pool="note"]');
+  const note = root.querySelector('[data-pool="note"]');
   if (note) {
-    note.textContent = report.latest && report.latest.length
+    note.textContent = report?.latest?.length
       ? `Резерв на операции: ${report.feePercent} %. Отчёт обновлён ${new Date(report.updatedAt).toLocaleString('ru-RU')}.`
       : 'Пул пуст. Приём взносов включится только после гейта 4; сейчас учитывать нечего, и это нормально.';
   }
-  renderEntries(report);
+  setText(root, '[data-pool="updated"]', 'Отчёт: публичный, только чтение');
+  renderEntries(root, report || {});
 }
 
-async function load() {
+export function renderPoolLoading(root) {
+  setText(root, '[data-pool="updated"]', 'Отчёт: публичный, только чтение · загружаем…');
+}
+
+export function renderPoolError(root) {
+  setText(root, '[data-pool="updated"]', 'Отчёт недоступен — обновите позже');
+  setText(root, '[data-pool="note"]', 'Сервер не отдал отчёт. Это не «нули»: данные просто не загрузились.');
+  for (const key of ['in', 'fee', 'fund', 'prizes', 'ops', 'balance']) {
+    setText(root, `[data-pool="${key}"]`, '—');
+  }
+  const payouts = root.querySelector('[data-pool="payouts"]');
+  if (payouts) {
+    payouts.textContent = 'Выплаты игрокам: статус недоступен';
+    payouts.classList.remove('is-on');
+  }
+  const body = root.querySelector('[data-pool="entries"]');
+  if (body) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.className = 'muted';
+    td.textContent = 'Операции не загружены: отчёт недоступен.';
+    tr.append(td);
+    body.replaceChildren(tr);
+  }
+}
+
+export async function loadPoolReport(root = document) {
   try {
     const res = await fetch('/pool.json', { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const report = await res.json();
-    render(report);
+    renderPoolReport(root, report);
+    return report;
   } catch {
-    setText('[data-pool="updated"]', 'Отчёт недоступен — обновите страницу позже');
-    setText('[data-pool="note"]', 'Сервер не отдал отчёт. Это не «нули»: данные просто не загрузились.');
+    renderPoolError(root);
+    return null;
   }
 }
 
-const updated = document.querySelector('[data-pool="updated"]');
-if (updated) {
-  updated.textContent = 'Отчёт: публичный, только чтение';
+if (document.body?.hasAttribute('data-pool-page')) {
+  renderPoolLoading(document);
+  loadPoolReport(document);
 }
-
-load();
