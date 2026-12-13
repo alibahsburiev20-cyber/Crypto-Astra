@@ -8,13 +8,13 @@
 // «терняются с ошибкой» — они просто никогда не находятся.
 //
 // Поэтому дальше любой код, которому нужно знать про сеть, спрашивает её здесь.
-// `PAY_CHAIN` — единственный переключатель: `tron` (значение по умолчанию) или
-// `bsc`.
+// `PAY_CHAIN` по умолчанию выбирает BNB; Polygon включается отдельным списком.
+// TRON остаётся допустим только для старых выплат/истории, не для новых депозитов.
 
 import type { Env } from '../env';
 import { isTestnetNetwork, readChain, type PayFlags } from './flags';
 import {
-  evmActiveKeys, evmActiveKeysError, evmChainId, evmConfirmations, evmMeta, evmNetwork, evmRpcUrl, evmUsdtContract,
+  evmActiveKeys, evmActiveKeysError, evmChainId, evmConfirmations, evmMeta, evmNetwork, evmRpcUrl, evmUsdcContract,
   type EvmNetworkKey,
 } from './evm/config';
 import { isEvmAddress, toChecksumAddress } from './evm/address';
@@ -23,7 +23,7 @@ import {
 } from './tron/contracts';
 import { isValidAddress as isTronAddress, normalizeAddress as normalizeTronAddress, addressToHex } from './tron/address';
 import { payNetwork as payNetworkName } from './flags';
-import { MICRO, usdtDecimals, type PayChain } from './units';
+import { MICRO, assetDecimals, type PayChain } from './units';
 
 /** Признак того, что рельс этой цепи готов принимать деньги в этой сборке. */
 export interface RailReadiness {
@@ -39,11 +39,13 @@ export interface RailReadiness {
 
 export interface ChainSpec {
   chain: PayChain;
+  /** Токен депозита этой цепи: USDC на EVM; USDT только в legacy-TRON-спеках. */
+  asset: 'USDT' | 'USDC';
   /** Среда: тестнет или прод. Для TRON это `nile`/`mainnet`, для BSC — testnet/mainnet. */
   network: PayNetworkLike;
-  /** Знаки USDT в этой сети: 6 в TRON, 18 в BNB Chain. */
+  /** Знаки токена в этой сети: USDC BNB 18, USDC Polygon 6, legacy TRON USDT 6. */
   decimals: number;
-  /** Контракт USDT. Пустая строка — принимать нечего, рельс выключен. */
+  /** Контракт разрешённого токена. Пустая строка — принимать нечего, рельс выключен. */
   contract: string;
   /** База API (TronGrid) или JSON-RPC эндпоинт. */
   apiBase: string;
@@ -84,8 +86,9 @@ function tronSpec(env: Env, network: PayNetworkLike): ChainSpec {
   const testnet = isTestnetNetwork(network);
   return {
     chain: 'tron',
+    asset: 'USDT',
     network,
-    decimals: usdtDecimals('tron'),
+    decimals: assetDecimals('tron'),
     contract: tronUsdtContract(env, network),
     apiBase: testnet ? TRON_API_NILE : TRON_API_MAINNET,
     // TRON: считаем деньги пришедшими после 20 блоков (~1 минута).
@@ -108,22 +111,22 @@ function tronSpec(env: Env, network: PayNetworkLike): ChainSpec {
  * тот же сканер, тот же замок `nonce` и ту же сверку квитанции, а не через
  * «похожий кусок кода, дописанный рядом».
  *
- * Контракт, RPC и подтверждения читаются ПО СЕТИ (`PAY_EVM_CONTRACT_BNB`,
- * `PAY_EVM_RPC_POL`, …), с откатом на легаси-переменные: одна общая
- * `PAY_EVM_CONTRACT` на две сети означала бы «контракт от Polygon в слоте BNB»,
- * а это не ошибка отчёта, а потерянные деньги.
+ * USDC-контракт читается только из новых `PAY_USDC_CONTRACT_BNB/POL` имён или
+ * из неизменяемых allowlist-адресов по умолчанию. Старые `PAY_EVM_CONTRACT*`
+ * USDT-настройки игнорируются, чтобы прежний токен не включился случайно.
  */
 function evmSpec(env: Env, network: PayNetworkLike, key: EvmNetworkKey): ChainSpec {
   const testnet = isTestnetNetwork(network);
   const meta = evmMeta(key);
   const config = evmNetwork(key, testnet);
   const chainId = evmChainId(key, testnet);
-  const contract = evmUsdtContract(key, testnet, env as unknown as Record<string, string | undefined>);
+  const contract = evmUsdcContract(key, testnet, env as unknown as Record<string, string | undefined>);
   const addressOk = isEvmAddress(contract);
   return {
     chain: meta.chain,
+    asset: 'USDC',
     network,
-    decimals: usdtDecimals(meta.chain),
+    decimals: assetDecimals(meta.chain),
     // Пустой контракт = приём выключен: в тестнете каждый крутит свой токен.
     //
     // Канон для EVM — нижний регистр с `0x`. Не «красивый» EIP-55, а именно
@@ -148,12 +151,12 @@ function evmSpec(env: Env, network: PayNetworkLike, key: EvmNetworkKey): ChainSp
   };
 }
 
-/** BNB Chain (BEP-20). USDT здесь — Binance-Peg BSC-USD, 18 знаков. */
+/** BNB Chain (BEP-20). USDC здесь — Binance-Peg USD Coin, 18 знаков. */
 function bscSpec(env: Env, network: PayNetworkLike): ChainSpec {
   return evmSpec(env, network, 'bnb');
 }
 
-/** Polygon PoS. USDT здесь — USDT0, 6 знаков (как в TRON, не как в BNB). */
+/** Polygon PoS. Здесь используется native USDC с 6 знаками. */
 function polygonSpec(env: Env, network: PayNetworkLike): ChainSpec {
   return evmSpec(env, network, 'polygon');
 }
@@ -169,7 +172,8 @@ function evmReadiness(key: EvmNetworkKey, contractConfigured: boolean, chainId: 
   void chainId;
   const wired = {
     // Выдача адресов `0x…` из семени Signer (`pay/evm/derivation.ts`, `/address`
-    // с `chain: "bsc"` или `"polygon"`), индекс — тот же, что у адреса другой сети.
+    // с `chain: "bsc"` или `"polygon"`); каждый адрес получает свой глобально
+    // выделенный `derivation_index` в `pay_addresses`.
     addresses: true,
     // `eth_getLogs` по `Transfer` + подтверждения + курсор по блокам
     // (`pay/evm/deposits.ts`) — один и тот же код на обе EVM-сети.
@@ -178,12 +182,10 @@ function evmReadiness(key: EvmNetworkKey, contractConfigured: boolean, chainId: 
     // квитанции в cron (`pay/evm/broadcast.ts`, `pay/evm/payouts.ts`).
     payouts: true,
   };
-  // Сеть выбрана, а USDT не указан — принимать и платить нечем: контракт в EVM
-  // это часть адреса денег, угадать его нельзя. Причина называется внутренней
-  // цепью (`bsc_contract_missing`), а не именем конфигурации: её читают
-  // `/pay/status.json`, алерты и прошлые отчёты.
+  // Сеть выбрана, а контракт USDC не указан — принимать нечего. Причина
+  // называется внутренней цепью, её читают `/pay/status.json` и алерты.
   if (!contractConfigured) {
-    return { addresses: true, deposits: false, payouts: false, reason: `${chainOfKey(key)}_contract_missing` };
+    return { addresses: true, deposits: false, payouts: false, reason: `${chainOfKey(key)}_usdc_contract_missing` };
   }
   // Совпадение `chainId` и контракта проверяет Signer (у него свой allowlist) —
   // здесь мы не имеем права запрещать выплаты по переменной, которой у Worker
@@ -202,9 +204,10 @@ export function chainSpec(env: Env, flags: Partial<Pick<PayFlags, 'network' | 'c
 }
 
 /**
- * Все активные EVM-сети разом. Нужно там, где деньги принимаются: адрес игрока
- * выводится из одного семени по одному индексу, поэтому «две сети» — это две
- * строки в `pay_addresses` и два скана за проход, а не две копии воркера.
+ * Все активные EVM-сети разом. Нужно там, где деньги принимаются: адреса
+ * выводятся из одного семени Signer, но получают отдельные глобально выделенные
+ * индексы в `pay_addresses`; поэтому «две сети» — это две строки и два скана за
+ * проход, а не две копии воркера.
  */
 export function evmChainSpecs(env: Env, flags: Partial<Pick<PayFlags, 'network' | 'chain'>> = {}): ChainSpec[] {
   const network = flags.network ?? payNetworkName(env);
@@ -228,7 +231,8 @@ function chainOfKey(key: EvmNetworkKey): PayChain {
 /**
  * Конфигурация конкретной цепи — для всего, что выбирается на строку, а не на
  * воркер: у заявки на выплату сеть своя, и «возьмём активную» отправляет деньги
- * в другую цепь (адрес-то совпадает).
+ * в другую цепь. Формат `0x…` подходит нескольким EVM-сетям, но это не делает
+ * выбор сети взаимозаменяемым.
  */
 export function chainSpecFor(
   env: Env, chain: PayChain, flags: Partial<Pick<PayFlags, 'network' | 'chain'>> = {},
@@ -237,8 +241,31 @@ export function chainSpecFor(
 }
 
 /**
- * Сети, в которых деньги вообще возможны в этой сборке: активная цепь плюс все
- * включённые EVM-сети.
+ * Сети, где разрешены новые депозиты. Это только EVM-сети из списка сканера:
+ * TRON остаётся в типах для старых записей/выплат, но никогда не попадает в
+ * этот список. Если PAY_CHAIN выбирает Polygon, а сканер его не включает,
+ * адрес не выдаётся.
+ */
+export function enabledDepositChains(env: Env): { chains: PayChain[]; error: string } {
+  const envRec = env as unknown as Record<string, string | undefined>;
+  const listError = evmActiveKeysError(envRec);
+  if (listError) return { chains: [], error: listError };
+  const active = readChain(env.PAY_CHAIN);
+  if (active.unknown) return { chains: [], error: `unknown_pay_chain:${String(env.PAY_CHAIN ?? '')}` };
+  const scanChains = evmActiveKeys(envRec).map((key) => evmMeta(key).chain);
+  if (active.chain !== 'tron' && !scanChains.includes(active.chain)) {
+    return { chains: [], error: `active_chain_not_scanned:${active.chain}` };
+  }
+  const chains = [...new Set([
+    ...(active.chain === 'tron' ? [] : [active.chain]),
+    ...scanChains,
+  ])];
+  return { chains, error: '' };
+}
+
+/**
+ * Сети, в которых деньги вообще возможны для выплат: активная цепь плюс все
+ * включённые EVM-сети. В отличие от новых депозитов, это может включать legacy TRON.
  *
  * `error` — причина, по которой список пуст. Возвращаем его, а не бросаем:
  * `/pay/status.json` обязан отвечать и объяснять, а не падать на опечатке в env.
@@ -262,13 +289,7 @@ export function activeChain(env: Env): { chain: PayChain; unknown: boolean } {
   return readChain(env.PAY_CHAIN);
 }
 
-/**
- * Сколько USDT игрок должен прислать, чтобы это вообще имело смысл.
- *
- * Мельче 1 micro (то есть 1e-6 USDT) зачислить нельзя, а на 18-значной сети
- * в хвосте перевода теряется ещё и пыль: `1.0000000000005` USDT зачислится как
- * ровно `1`. Отсюда и требование «целое число» на витрине.
- */
+/** Минимальный размер пополнения: один USD-credit, без плавающей точки. */
 export function minDepositMicro(): number {
   return MICRO;
 }

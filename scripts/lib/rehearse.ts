@@ -13,9 +13,9 @@
 // расхождении «зелёный скрипт / пустой кошелёк» ловят не тесты, а неделю
 // поддержки.
 
-import { parsePayChain, usdtDecimals } from '../../worker/src/pay/units';
+import { assetDecimals, parsePayChain } from '../../worker/src/pay/units';
 import {
-  evmActiveKeys, evmActiveKeysError, evmChainId, evmConfirmations, evmMeta, evmNetwork, evmRpcUrl, evmUsdtContract,
+  evmActiveKeys, evmActiveKeysError, evmChainId, evmConfirmations, evmMeta, evmNetwork, evmRpcUrl, evmUsdcContract,
 } from '../../worker/src/pay/evm/config';
 
 /** `'testnet' | 'mainnet'` — то, что понимает прогон; всё, кроме mainnet, тест. */
@@ -37,7 +37,9 @@ export interface RehearseCheck {
 export interface RehearseEnv {
   PAY_CHAIN?: string;
   PAY_NETWORK?: string;
-  PAY_EVM_CONTRACT?: string;
+  PAY_USDC_CONTRACT?: string;
+  PAY_USDC_CONTRACT_BNB?: string;
+  PAY_USDC_CONTRACT_POL?: string;
   PAY_EVM_RPC?: string;
   PAY_EVM_CONFIRMATIONS?: string;
   PAY_HOT_ADDRESS?: string;
@@ -45,13 +47,15 @@ export interface RehearseEnv {
   SWEEP_ENABLED?: string;
   POOL_ENABLED?: string;
   SIGNER_PRIVATE_KEY?: string;
-  SIGNER_EVM_CONTRACT?: string;
+  SIGNER_EVM_USDC_CONTRACT?: string;
+  SIGNER_EVM_USDC_CONTRACT_BNB?: string;
+  SIGNER_EVM_USDC_CONTRACT_POL?: string;
   SIGNER_EVM_CHAIN_IDS?: string;
   SIGNER_MAX_TX_MICRO?: string;
   [key: string]: string | undefined;
 }
 
-/** Милли-единицы USDT (6 знаков) в «raw» сети с `decimals` знаками. */
+/** USD-credit micro (6 знаков) в raw-шкалу USDC этой сети. */
 export function microToRaw(micro: number, decimals = 18): bigint {
   const m = BigInt(Math.trunc(Number(micro) || 0));
   return m * 10n ** BigInt(decimals - 6);
@@ -78,7 +82,7 @@ export interface RehearseChainConfig {
   key: 'bnb' | 'polygon';
   network: 'testnet' | 'mainnet';
   contract: string;
-  /** Знаки USDT в этой сети: 18 в BNB, 6 в Polygon. */
+  /** USDC decimals: 18 в BNB Chain, 6 в Polygon. */
   decimals: number;
   /** Подтверждений ждём столько же, сколько боевой код. */
   confirmations: number;
@@ -102,25 +106,25 @@ export function checkChainEnv(env: RehearseEnv): RehearseChainConfig {
     chain: (chain ?? 'bsc') as 'bsc' | 'polygon',
     key: (chain === 'polygon' ? 'polygon' : 'bnb') as 'bnb' | 'polygon',
     network: testnetOf(network),
-    contract: String(resolved?.contract ?? env.PAY_EVM_CONTRACT ?? '').trim().toLowerCase(),
-    decimals: chain ? usdtDecimals(chain) : 18,
+    contract: String(resolved?.contract ?? env[chain === 'polygon' ? 'PAY_USDC_CONTRACT_POL' : 'PAY_USDC_CONTRACT_BNB'] ?? env.PAY_USDC_CONTRACT ?? '').trim().toLowerCase(),
+    decimals: chain ? assetDecimals(chain) : 18,
     confirmations: Number(resolved?.confirmations ?? Number(env.PAY_EVM_CONFIRMATIONS ?? 0) ?? 0),
     expectedChainId: chain ? evmChainId(chain === 'polygon' ? 'polygon' : 'bnb', testnetOf(network) !== 'mainnet') : 56,
     gasSymbol: chain === 'polygon' ? 'POL' : 'BNB',
   });
 
   // TRON в этом прогоне быть не должно: рельс заморожен, и «проверили TRON» в
-  // отчёте выглядело бы как «проверили USDT-рельс», чего он не подтверждает.
+  // отчёте выглядело бы как «проверили USDC-рельс», чего он не подтверждает.
   if (chain !== 'bsc' && chain !== 'polygon') {
-    push('сеть', 'fail', `PAY_CHAIN="${rawChain}" — прогон проверяет EVM-рельс USDT (\`bsc\` или \`polygon\`), прогонять нечего`, { fatal: true });
+    push('сеть', 'fail', `PAY_CHAIN="${rawChain}" — прогон проверяет EVM-рельс USDC (\`bsc\` или \`polygon\`), прогонять нечего`, { fatal: true });
     return result(true);
   }
   const key: 'bnb' | 'polygon' = chain === 'polygon' ? 'polygon' : 'bnb';
   const testnet = network !== 'mainnet';
   push('сеть', 'ok', `PAY_CHAIN="${chain}" — ${evmMeta(key).label}${testnet ? ' (тестнет)' : ''}`);
 
-  if (network !== 'testnet' && network !== 'mainnet') {
-    push('среды', 'fail', `PAY_NETWORK="${network}" — неизвестное значение, деньги выключены`, { fatal: true });
+  if (network !== 'testnet' && network !== 'nile' && network !== 'mainnet') {
+    push('среды', 'fail', `PAY_NETWORK="${network}" — неизвестное значение; ожидается nile/testnet или mainnet`, { fatal: true });
     return result(true);
   }
   push('среды', 'ok', testnet
@@ -130,21 +134,22 @@ export function checkChainEnv(env: RehearseEnv): RehearseChainConfig {
   // Контракт, RPC, подтверждения и `chainId` берём из боевого резолвера, а не
   // читаем переменные руками: прогон обязан проверять ровно ту конфигурацию,
   // с которой воркер выйдет в сеть, включая приоритет `*_POL` над общей.
-  const contract = evmUsdtContract(key, testnet, env);
+  const contract = evmUsdcContract(key, testnet, env);
   if (!/^0x[0-9a-fA-F]{40}$/.test(contract)) {
+    const contractVar = chain === 'polygon' ? 'PAY_USDC_CONTRACT_POL' : 'PAY_USDC_CONTRACT_BNB';
     push('контракт', 'fail', contract
-      ? `контракт USDT (${chain === 'polygon' ? 'PAY_EVM_CONTRACT_POL' : 'PAY_EVM_CONTRACT'})="${contract}" — не адрес`
-      : `контракт USDT не задан (${chain === 'polygon' ? 'PAY_EVM_CONTRACT_POL' : 'PAY_EVM_CONTRACT'}): приём сам выключается (${chain}_contract_missing)`, { fatal: true });
+      ? `контракт USDC (${contractVar})="${contract}" — не адрес`
+      : `тестовый контракт USDC не задан (${contractVar}): приём выключен (${chain}_usdc_contract_missing)`, { fatal: true });
     return result(true);
   }
-  push('контракт', 'ok', `контракт USDT задан: ${contract}`);
+  push('контракт', 'ok', `контракт USDC задан: ${contract}`);
 
   const rpc = evmRpcUrl(key, testnet, env);
   if (!rpc) {
     push('нода', 'fail', 'RPC пуст — читать сеть нечем', { fatal: true });
     return result(true);
   }
-  push('нода', 'ok', `RPC=${rpc}, chainId ${evmChainId(key, testnet)}, знаков ${usdtDecimals(chain)}`);
+  push('нода', 'ok', `RPC=${rpc}, chainId ${evmChainId(key, testnet)}, знаков ${assetDecimals(chain)}`);
 
   // Список сетей сканера: если активной цепи в нём нет, `pay/chain.ts` не отдаст
   // ни одной спеки, и «прогон зелёный» означал бы «мы ничего не смотрели».
@@ -191,7 +196,7 @@ export function checkChainEnv(env: RehearseEnv): RehearseChainConfig {
   if (!hot) {
     push('кошелёк', 'fail', 'PAY_HOT_ADDRESS пуст — смотреть баланс и слать выплаты некуда', { fatal: true });
   } else if (hot.startsWith('T')) {
-    push('кошелёк', 'fail', 'PAY_HOT_ADDRESS в форме TRON (T…) — в BSC это чужой адрес, USDT уйдут в никуда', { fatal: true });
+    push('кошелёк', 'fail', 'PAY_HOT_ADDRESS в форме TRON (T…) — в BSC это чужой адрес, USDC уйдут в никуда', { fatal: true });
   } else if (!/^0x[0-9a-fA-F]{40}$/.test(hot)) {
     push('кошелёк', 'fail', `PAY_HOT_ADDRESS="${hot}" — не 0x-адрес`, { fatal: true });
   } else {
@@ -233,7 +238,7 @@ export function depositVerdict(input: DepositVerdictInput): { status: VerdictSta
     return {
       status: 'skip',
       reason: 'в отсканированном окне переводов на адрес игрока нет',
-      hint: 'отправьте USDT тестовой сети на адрес игрока и повторите с --wait',
+      hint: 'отправьте тестовый USDC на адрес игрока и повторите с --wait',
     };
   }
   const expected = BigInt(Math.trunc(Number(input.expectedMicro) || 0));
@@ -250,7 +255,7 @@ export function depositVerdict(input: DepositVerdictInput): { status: VerdictSta
   }
   return {
     status: 'ok',
-    reason: `зачислено ровно ${expected} микро (${formatUsdt(expected)} USDT) по событий: ${input.events}${input.rejected ? `, отброшено чужих: ${input.rejected}` : ''}`,
+    reason: `зачислено ровно ${expected} микро (${formatUsdt(expected)} USD) по событий: ${input.events}${input.rejected ? `, отброшено чужих: ${input.rejected}` : ''}`,
   };
 }
 
@@ -334,8 +339,8 @@ export function payoutTxCheck(input: {
       step: 'сумма',
       status: dec.amountRaw === expectedRaw ? 'ok' : 'fail',
       reason: dec.amountRaw === expectedRaw
-        ? `сумма в каллдейте: ${dec.amountRaw} raw (${formatUsdt(want.amountMicro)} USDT)`
-        : `сумма в каллдейте ${dec.amountRaw}, ожидали ${expectedRaw} (${formatUsdt(want.amountMicro)} USDT) — 6/18 знаков перепутаны`,
+        ? `сумма в каллдейте: ${dec.amountRaw} raw (${formatUsdt(want.amountMicro)} USD)`
+        : `сумма в каллдейте ${dec.amountRaw}, ожидали ${expectedRaw} (${formatUsdt(want.amountMicro)} USD) — 6/18 знаков перепутаны`,
     });
   }
 
@@ -405,7 +410,7 @@ export function ledgerVerdict(input: {
     step: 'баланс',
     status: expected === actual ? 'ok' : 'fail',
     reason: expected === actual
-      ? `${formatUsdt(before)} + ${formatUsdt(deposited)} − ${formatUsdt(paid)} = ${formatUsdt(actual)} USDT`
+      ? `${formatUsdt(before)} + ${formatUsdt(deposited)} − ${formatUsdt(paid)} = ${formatUsdt(actual)} USD`
       : `ожидали ${expected} микро, в балансе ${actual} микро`,
   }];
   out.push({
@@ -444,14 +449,15 @@ export function signerGuardsCheck(input: {
     push('ключ', 'ok', 'ключ подписи есть (в прогоне используется только локально, в сеть не передаётся)');
   }
 
-  // Имена переменных Signer — те же, что у него в коде: `SIGNER_EVM_CONTRACT`
-  // исторически описывает BNB, Polygon настраивается только `..._POL`. Сверять
-  // polygon-выплату с общим контрактом — значит «allowlist совпал», хотя Signer
-  // отказал бы на `contract_mismatch`.
-  const varName = key === 'polygon' ? 'SIGNER_EVM_CONTRACT_POL' : 'SIGNER_EVM_CONTRACT';
-  const allowContract = String(
-    env[varName] ?? (key === 'polygon' ? '' : env.SIGNER_EVM_CONTRACT ?? ''),
+  // Allowlist is USDC-only and split by chain. The shared name is BNB-only;
+  // a Polygon payout must never be compared against the BNB contract.
+  const varName = key === 'polygon' ? 'SIGNER_EVM_USDC_CONTRACT_POL' : 'SIGNER_EVM_USDC_CONTRACT_BNB';
+  const configured = String(
+    env[varName] ?? (key === 'polygon' ? '' : env.SIGNER_EVM_USDC_CONTRACT ?? ''),
   ).trim().toLowerCase();
+  const pinnedMainnet = input.chainId === evmChainId(key, false)
+    && String(input.contract).toLowerCase() === evmNetwork(key, false).usdc.toLowerCase();
+  const allowContract = configured || (pinnedMainnet ? String(input.contract).toLowerCase() : '');
   if (allowContract && allowContract !== String(input.contract).toLowerCase()) {
     push('allowlist контракта', 'fail', `${varName}=${allowContract}, а прогон шлёт на ${input.contract} — Signer бы отказал (contract_mismatch)`);
   } else if (!allowContract) {
@@ -461,7 +467,9 @@ export function signerGuardsCheck(input: {
     push('allowlist контракта', 'skip',
       `${varName} не задан: в бою Signer не подпишет ни одну выплату этой сети (contract_misconfigured), в прогоне подпись локальная`);
   } else {
-    push('allowlist контракта', 'ok', `${varName} совпадает с контрактом прогона`);
+    push('allowlist контракта', 'ok', configured
+      ? `${varName} совпадает с контрактом прогона`
+      : `Signer использует закреплённый mainnet-контракт ${input.contract}`);
   }
 
   const allowChains = String(env.SIGNER_EVM_CHAIN_IDS ?? '').split(',').map((s) => Number(s.trim())).filter(Boolean);
@@ -509,7 +517,7 @@ export function summarize(steps: { step?: string; status: VerdictStatus }[]): {
   };
 }
 
-/** Микро-USDT в человекочитаемое число. */
+/** USD-credit micro в человекочитаемое число (legacy export name). */
 export function formatUsdt(micro: number | bigint): string {
   const v = BigInt(Math.trunc(Number(micro) || 0));
   const sign = v < 0n ? '-' : '';

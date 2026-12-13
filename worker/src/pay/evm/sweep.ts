@@ -1,14 +1,13 @@
-// План сбора (sweep) в BNB Chain: только чтение, ничего не подписывает.
+// План EVM-сбора (BNB Chain / Polygon): только чтение, ничего не подписывает.
 //
 // В чём разница с TRON и почему это отдельный файл. На TRON комиссию можно
-// делегировать энергией, и у нас заведомо есть TRX на адресе игрока — мы сами
-// их туда заводим вместе с депозитом (нет). На BSC газа в чужом кошельке нет
-// никогда: игрок присылает USDT, а BNB там не появляется. Значит «собрать»
-// означает сначала «занести BNB», и это отдельное решение с отдельной ценой, а
-// не техническая деталь.
+// делегировать энергией. В EVM на депозитном адресе может лежать USDC, но не
+// нативная монета на gas (BNB на BNB Chain или POL на Polygon). Поэтому «собрать»
+// иногда означает сначала отдельно решить вопрос с нативным gas-токеном, а не
+// просто подписать `transfer`.
 //
 // Поэтому план здесь — это три списка: что можно забрать прямо сейчас, что
-// уперлось в газ, и сколько BNB на это нужно. Итоговая сумма «sweepable» —
+// уперлось в газ, и сколько нативной монеты на это нужно. Итоговая «sweepable» —
 // ровно то, что уйдёт без внешнего вмешательства.
 
 import { formatMicroUsdt } from '../tron/amount';
@@ -27,10 +26,12 @@ export const SWEEP_PLAN_LIMIT = 500;
 export interface EvmSweepRow {
   address: string;
   userId: string | null;
+  /** USDC balance in USD-credit micro; legacy property name retained. */
   usdtMicro: number;
   gasWei: bigint;
-  /** Балансы прочитались, и BNB хватает на один `transfer`. */
+  /** Балансы прочитались, и нативной монеты сети хватает на один `transfer`. */
   enoughGas: boolean;
+  /** Legacy blocker names retained; `bnb_missing` also covers missing POL on Polygon. */
   blocker: 'no_usdt' | 'below_min' | 'bnb_missing' | 'chain_error' | null;
   sweepable: boolean;
   error: string | null;
@@ -48,10 +49,11 @@ export interface EvmSweepPlan {
   addresses: number;
   rows: EvmSweepRow[];
   totals: {
+    /** USDC balance in USD-credit micro; legacy property name retained. */
     usdtMicro: number;
-    /** Сколько BNB лежит на адресах игроков (wei). */
+    /** Native balance of the selected EVM chain, in wei. */
     gasWei: bigint;
-    /** Сколько BNB нужно занести, чтобы собрать то, что уперлось в газ. */
+    /** Native gas token needed to collect addresses that lack gas. */
     gasNeededWei: bigint;
     sweepableMicro: number;
     belowMinMicro: number;
@@ -137,9 +139,7 @@ export async function evmSweepPlan(input: EvmSweepInput): Promise<EvmSweepPlan> 
 
   for (const row of found.rows) {
     try {
-      // `chain` здесь не для красоты: баланс USDT читается шкалой сети, и
-      // polygon-адрес, прочитанный «как BNB», дал бы 1e12-ю долю остатка — план
-      // сбора показал бы «мелочь, собиравать нечего» там, где лежат деньги.
+      // `chain` задаёт точную шкалу USDC: 18 знаков на BNB Chain и 6 на Polygon.
       const balances = await evmAccountBalances(input.rpc, input.contract, row.address, input.chain ?? 'bsc');
       const enoughGas = balances.gasWei >= fee;
       const blocker: EvmSweepRow['blocker'] = balances.usdtMicro <= 0
@@ -166,8 +166,8 @@ export async function evmSweepPlan(input: EvmSweepInput): Promise<EvmSweepPlan> 
   let gasWei = 0n;
   let sweepableMicro = 0;
   let belowMinMicro = 0;
-  // Сколько BNB не хватает там, где USDT есть, а газа нет. Считаем по верхней
-  // оценке (полный лимит газа по максимальной ставке), а не по факту.
+  // Сколько native gas не хватает там, где USDC есть, а газа нет. Считаем по
+  // верхней оценке (полный лимит газа по максимальной ставке), а не по факту.
   let gasNeededWei = 0n;
   for (const row of rows) {
     usdtMicro += row.usdtMicro;
@@ -199,11 +199,12 @@ export async function evmSweepPlan(input: EvmSweepInput): Promise<EvmSweepPlan> 
   };
 }
 
+/** USDC/native-gas display; legacy response keys (`usdt`, `bnb`, `bnbNeeded`) remain stable. */
 export function formatSweepTotals(plan: EvmSweepPlan): { usdt: string; bnb: string; bnbNeeded: string } {
   return {
     usdt: formatMicroUsdt(plan.totals.usdtMicro),
     bnb: formatBnb(plan.totals.gasWei),
-    // Верхняя оценка худшего случая: «столько BNB надо занести, чтобы собрать всё».
+    // Верхняя оценка худшего случая: сколько native gas нужно занести, чтобы собрать всё.
     bnbNeeded: formatBnb(plan.totals.gasNeededWei + GAS_TOPUP_WEI * BigInt(plan.rows.filter((r) => r.blocker === 'bnb_missing').length)),
   };
 }

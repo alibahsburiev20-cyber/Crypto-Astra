@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  PAY_CHAIN_INDEXES, PAY_PARTIAL_INDEXES, PAY_SCHEMA_VERSION, PAY_STATEMENTS, PAY_TABLES, PAY_TRIGGERS,
-  PAY_ADDRESSES_REBUILD, ensurePaySchema, resetPaySchemaForTests, upgradePayAddressChains,
+  PAY_DEPOSIT_INDEXES, PAY_PARTIAL_INDEXES, PAY_SCHEMA_VERSION, PAY_STATEMENTS, PAY_TABLES, PAY_TRIGGERS,
+  PAY_ADDRESSES_REBUILD, ensurePaySchema, resetPaySchemaForTests, upgradePayAddressChains, upgradePayDepositChains,
 } from '../../src/pay/schema';
 import { d1From } from '../helpers/d1';
 
@@ -15,8 +15,8 @@ import { d1From } from '../helpers/d1';
 /**
  * Миграции применяются порядком, как их применяет `wrangler d1 migrations apply`:
  * 0007 создаёт таблицы «как было», 0008 перестраивает `pay_addresses` под
- * колонку `chain`. Сверять код с одной только 0007 было бы неправильно:
- * расхождение «до/после» и есть предмет этой миграции.
+ * колонку `chain`, последующие миграции добавляют сети/выплаты/сборы, а 0014
+ * включает chain-scoped события и immutable-метаданные токена/сети.
  */
 const MIGRATION_DIR = '../../migrations/d1/';
 const MIGRATION_0007 = MIGRATION_DIR + '0007_astra_pay.sql';
@@ -25,6 +25,11 @@ const MIGRATIONS = [
   MIGRATION_DIR + '0008_pay_addresses_chain.sql',
   MIGRATION_DIR + '0009_pay_addresses_polygon.sql',
   MIGRATION_DIR + '0010_pay_withdrawals_chain.sql',
+  // Журнал сборов: `pay_sweeps` обязана совпадать с кодом так же, как остальное, —
+  // иначе «рантайм создал то, чего миграция не знает» пройдёт незамеченным.
+  MIGRATION_DIR + '0012_pay_sweeps.sql',
+  MIGRATION_DIR + '0013_evm_send_intents.sql',
+  MIGRATION_DIR + '0014_pay_deposit_metadata.sql',
 ];
 
 function migrationSql(name: string): string {
@@ -34,6 +39,12 @@ function migrationSql(name: string): string {
 function fromMigration(): DatabaseSync {
   const db = new DatabaseSync(':memory:');
   for (const name of MIGRATIONS) db.exec(migrationSql(name));
+  return db;
+}
+
+function fromMigrationBeforeDepositUpgrade(): DatabaseSync {
+  const db = new DatabaseSync(':memory:');
+  for (const name of MIGRATIONS.slice(0, -1)) db.exec(migrationSql(name));
   return db;
 }
 
@@ -48,6 +59,7 @@ function fromCode(times = 1): DatabaseSync {
   const db = new DatabaseSync(':memory:');
   for (let i = 0; i < times; i += 1) {
     for (const s of PAY_STATEMENTS) db.exec(s);
+    for (const s of PAY_DEPOSIT_INDEXES) db.exec(s);
     for (const s of PAY_PARTIAL_INDEXES) db.exec(s);
     for (const s of PAY_TRIGGERS) db.exec(s);
   }
@@ -72,12 +84,11 @@ function columns(db: DatabaseSync, table: string): string[] {
 const T0 = 1_700_000_000_000;
 
 describe('схема pay_*', () => {
-  it('миграция создаёт ровно 15 таблиц', () => {
+  it('миграции создают полный набор таблиц', () => {
     const db = fromMigration();
     expect(tables(db)).toEqual([...PAY_TABLES].sort());
-    // 3 — это «у адреса есть сеть» (`pay_addresses.chain`), «эта сеть — Polygon»
-    // (0009) и «у заявки на выплату своя сеть» (0010).
-    expect(PAY_SCHEMA_VERSION).toBe(3);
+    // v6 scopes blockchain event identities by chain and adds immutable deposit metadata.
+    expect(PAY_SCHEMA_VERSION).toBe(6);
   });
 
   it('код и миграция не расходятся по колонкам', () => {
@@ -103,6 +114,98 @@ describe('схема pay_*', () => {
     db.prepare(`INSERT INTO pay_audit_log (id, actor, action, created_at) VALUES ('a1', 'admin', 'ok', ?)`).run(T0);
     expect(() => db.prepare("DELETE FROM pay_audit_log WHERE id = 'a1'").run())
       .toThrow(/append-only/);
+  });
+
+  it('переезд событий на chain-scoped ключ сохраняет legacy deposits и ledger hashes', async () => {
+    resetPaySchemaForTests();
+    const raw = fromMigrationBeforeDepositUpgrade();
+    const db = d1Over(raw);
+    const txid = 'ab'.repeat(32);
+    const polygonAddress = '0x' + '11'.repeat(20);
+    raw.prepare(`INSERT INTO pay_addresses (id, user_id, chain, address, hex, derivation_index, created_at)
+                 VALUES ('address-pol', 'u1', 'polygon', ?, ?, 1, ?)`).run(polygonAddress, polygonAddress.slice(2), T0);
+    raw.prepare(`INSERT INTO pay_chain_events
+      (txid, event_index, block_height, block_time, from_addr, to_addr, contract, amount_micro, status, raw, created_at)
+      VALUES (?, 0, 100, ?, '0xfrom', ?, '0xc2132d05d31c914a87c6611c10748aeb04b58e8f', 1000000, 'success', '{}', ?)`)
+      .run(txid, T0, polygonAddress, T0);
+    raw.prepare(`INSERT INTO pay_deposits
+      (id, txid, event_index, user_id, address, amount_micro, status, created_at)
+      VALUES ('legacy-deposit', ?, 0, 'u1', ?, 1000000, 'credited', ?)`)
+      .run(txid, polygonAddress, T0);
+    raw.prepare(`INSERT INTO pay_ledger
+      (id, user_id, asset, delta, reason, source_ref, idem_key, prev_hash, hash, created_at)
+      VALUES ('legacy-ledger', 'u1', 'USDT', 1000000, 'deposit', ?, ?, ?, ?, ?)`)
+      .run(`${txid}:0`, `dep:${txid}:0`, '0'.repeat(64), 'legacy-hash', T0);
+
+    expect(await ensurePaySchema(db)).toBe(true);
+    expect(raw.prepare('SELECT chain, txid, event_index FROM pay_chain_events').get())
+      .toEqual({ chain: 'polygon', txid, event_index: 0 });
+    expect(raw.prepare('SELECT id, chain, txid, event_index FROM pay_deposits').get())
+      .toEqual({ id: 'legacy-deposit', chain: 'polygon', txid, event_index: 0 });
+    expect(raw.prepare('SELECT chain, asset, network FROM pay_deposit_metadata').get())
+      .toEqual({ chain: 'polygon', asset: 'USDT', network: 'mainnet' });
+    expect(raw.prepare('SELECT asset, delta, source_ref, idem_key, prev_hash, hash FROM pay_ledger').get())
+      .toEqual({ asset: 'USDT', delta: 1000000, source_ref: `${txid}:0`, idem_key: `dep:${txid}:0`, prev_hash: '0'.repeat(64), hash: 'legacy-hash' });
+
+    // Same EVM tx hash/log index on a different chain is now a distinct event/deposit.
+    raw.prepare(`INSERT INTO pay_chain_events
+      (chain, txid, event_index, block_height, from_addr, to_addr, contract, amount_micro, created_at)
+      VALUES ('bsc', ?, 0, 100, '0xfrom', '0x' || ?, '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d', 1000000, ?)`)
+      .run(txid, '22'.repeat(20), T0);
+    expect(raw.prepare('SELECT COUNT(*) AS n FROM pay_chain_events WHERE txid = ? AND event_index = 0')
+      .get(txid)).toEqual({ n: 2 });
+  });
+
+  it('pay_deposits keeps id as primary key and chain event as UNIQUE during runtime upgrade', async () => {
+    const raw = fromMigration();
+    const txid = 'cd'.repeat(32);
+    raw.prepare(`INSERT INTO pay_deposits
+      (id, chain, txid, event_index, user_id, address, amount_micro, status, created_at)
+      VALUES ('stable-deposit', 'bsc', ?, 0, 'u1', '0x${'11'.repeat(20)}', 1000000, 'credited', ?)`)
+      .run(txid, T0);
+
+    const base = d1From(raw).db;
+    const seenSql: string[] = [];
+    const tracked = {
+      prepare(sql: string) {
+        seenSql.push(sql);
+        return base.prepare(sql);
+      },
+      batch(statements: unknown[]) {
+        return base.batch(statements as never[]);
+      },
+    } as unknown as D1Database;
+    await upgradePayDepositChains(tracked);
+
+    expect(seenSql.some((sql) => sql.includes('pay_deposits_chain_new'))).toBe(false);
+    const columns = raw.prepare('PRAGMA table_info(pay_deposits)').all() as Array<{ name: string; pk: number }>;
+    expect(columns.find((column) => column.name === 'id')?.pk).toBe(1);
+    expect(columns.find((column) => column.name === 'chain')?.pk).toBe(0);
+    expect(raw.prepare('SELECT id, chain, txid, event_index FROM pay_deposits').get())
+      .toEqual({ id: 'stable-deposit', chain: 'bsc', txid, event_index: 0 });
+    expect(raw.prepare('SELECT chain, asset FROM pay_deposit_metadata').get())
+      .toEqual({ chain: 'bsc', asset: 'USDT' });
+
+    raw.prepare(`INSERT INTO pay_deposits
+      (id, chain, txid, event_index, user_id, address, amount_micro, created_at)
+      VALUES ('other-chain', 'polygon', ?, 0, 'u2', '0x${'22'.repeat(20)}', 1000000, ?)`)
+      .run(txid, T0);
+    expect(() => raw.prepare(`INSERT INTO pay_deposits
+      (id, chain, txid, event_index, user_id, address, amount_micro, created_at)
+      VALUES ('same-chain-duplicate', 'bsc', ?, 0, 'u3', '0x${'33'.repeat(20)}', 1000000, ?)`)
+      .run(txid, T0)).toThrow(/UNIQUE/);
+  });
+
+  it('метаданные депозита фиксируют сеть и токен и не редактируются', () => {
+    const db = fromMigration();
+    db.prepare(`INSERT INTO pay_deposit_metadata (txid, event_index, chain, asset, network, created_at)
+                VALUES ('tx-usdc', 1, 'polygon', 'USDC', 'mainnet', ?)` ).run(T0);
+    expect(() => db.prepare("UPDATE pay_deposit_metadata SET chain = 'bsc' WHERE txid = 'tx-usdc'").run())
+      .toThrow(/immutable/);
+    expect(() => db.prepare("DELETE FROM pay_deposit_metadata WHERE txid = 'tx-usdc'").run())
+      .toThrow(/immutable/);
+    expect(db.prepare('SELECT chain, asset, network FROM pay_deposit_metadata WHERE txid = ?')
+      .get('tx-usdc')).toEqual({ chain: 'polygon', asset: 'USDC', network: 'mainnet' });
   });
 
   it('одна и та же операция не попадает в Ledger дважды', () => {
@@ -333,20 +436,17 @@ describe('ensurePaySchema', () => {
     resetPaySchemaForTests();
     const { db, seen } = countingDb();
     expect(await ensurePaySchema(db)).toBe(true);
-    // +3: `pay_addresses` поднимается и проверяется до общего списка (иначе DDL
-    // с `chain` падает на старой базе), поэтому отдельный прогон DDL этой таблицы,
-    // проба «есть ли колонка chain» и проба «CHECK знает polygon» (текст таблицы
-    // из sqlite_master) — три запроса сверх списка.
-    const total = PAY_STATEMENTS.length + PAY_PARTIAL_INDEXES.length
-      + PAY_CHAIN_INDEXES.length + PAY_TRIGGERS.length + 3;
-    expect(seen).toHaveLength(total);
+    // Schema bootstrap performs address-table checks plus PRAGMA introspection
+    // for event/deposit keys before deciding which legacy tables need rebuilding.
+    const firstRunQueryCount = seen.length;
+    expect(firstRunQueryCount).toBeGreaterThan(PAY_STATEMENTS.length);
     expect(seen.some((s) => s.includes('pay_ledger_no_update'))).toBe(true);
     // Индекс против ветвления журнала — отдельной группой: он создаётся с
     // try/catch, чтобы уже существующий форк в проде не обрубил весь контур.
     expect(seen.some((s) => s.includes('ux_pay_ledger_prev'))).toBe(true);
 
     expect(await ensurePaySchema(db)).toBe(true);
-    expect(seen).toHaveLength(total); // промис запомнен на изолят
+    expect(seen).toHaveLength(firstRunQueryCount); // промис запомнен на изолят
   });
 
   it('ошибка не залипает: следующий вызов пробует снова', async () => {

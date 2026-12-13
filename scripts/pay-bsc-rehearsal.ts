@@ -17,8 +17,8 @@
 //   по умолчанию — сеть: реальная нода BSC-тестнета. Нужно, чтобы шаг был
 //                проверен по-настоящему:
 //                - доступ к PAY_EVM_RPC из той машины, где запущен скрипт;
-//                - тестовый USDT-контракт, задеплоленный под `PAY_EVM_CONTRACT`
-//              //                - тестовые USDT на адресе игрока (иначе нечего зачислять);
+//                - тестовый USDC-контракт, задеплоленный под `PAY_USDC_CONTRACT_BNB/POL`
+//                - тестовые USDC на адресе игрока (иначе нечего зачислять);
 //                - тестовый BNB на «горячем» кошельке, если просите настоящую
 //                  отправку (`--send`).
 //                Боевые флаги (`PAYOUTS_ENABLED`/`SWEEP_ENABLED`) скрипт не
@@ -27,7 +27,7 @@
 //
 // Запуск:
 //   npm run pay:rehearse -- --loopback
-//   PAY_CHAIN=bsc PAY_NETWORK=testnet PAY_EVM_CONTRACT=0x… PAY_HOT_ADDRESS=0x… \
+//   PAY_CHAIN=bsc PAY_NETWORK=nile PAY_USDC_CONTRACT_BNB=0x… PAY_HOT_ADDRESS=0x… \
 //     npx tsx scripts/pay-bsc-rehearsal.ts --blocks 3000 --wait 600
 //   # настоящая отправка (нужен тестовый BNB на кошельке):
 //   … --send --hot-key <hex>
@@ -47,6 +47,7 @@ import { buildPayoutTx, PAYOUT_GAS_LIMIT, payoutGas, sendUsdtEvm, type EvmSigner
 import { applyEvmPayoutConfirmations, nonceKey, releaseNonce, reserveNonce, verifyPayout } from '../worker/src/pay/evm/payouts';
 import { approveWithdrawal, markBroadcast, minWithdrawMicro, requestWithdrawal, reserveWithdrawal } from '../worker/src/pay/payouts';
 import { evmSweepPlan } from '../worker/src/pay/evm/sweep';
+import { formatPayoutQueueReport, pendingPayoutQueue, runEvmPayoutQueue } from '../worker/src/pay/evm/payoutSend';
 import { deriveEvmKey } from '../worker/src/pay/evm/derivation';
 import { evmAddressFromPrivateKey, toChecksumAddress } from '../worker/src/pay/evm/address';
 import { keccak256, keccak256Hex } from '../worker/src/pay/crypto/keccak';
@@ -150,11 +151,10 @@ function buildEnv(args: Args): Record<string, string> {
   // означало бы «адреса выдаём в Polygon, а `evmChainSpecs` по умолчанию смотрит
   // BNB» — и прогон проверял бы не ту сеть, которую назван проверять.
   if (!env.PAY_EVM_CHAINS) env.PAY_EVM_CHAINS = env.PAY_CHAIN === 'polygon' || env.PAY_CHAIN === 'pol' || env.PAY_CHAIN === 'matic' ? 'polygon' : 'bnb';
-  // Имя переменной — по сети. Прогон Polygon обязан настраиваться `PAY_EVM_*_POL`
-  // (как и воркер): писать polygon-контракт в общий `PAY_EVM_CONTRACT` — это
-  // «токен BNB в слоте Polygon», и прогон проверял бы не ту конфигурацию.
+  // Contract overrides are testnet-only and chain-specific; the worker ignores
+  // old PAY_EVM_CONTRACT* USDT settings after the asset migration.
   const suffix = env.PAY_CHAIN === 'polygon' || env.PAY_CHAIN === 'pol' || env.PAY_CHAIN === 'matic' ? 'POL' : 'BNB';
-  const contractKey = `PAY_EVM_CONTRACT${suffix === 'POL' ? '_POL' : ''}`;
+  const contractKey = `PAY_USDC_CONTRACT_${suffix}`;
   const rpcKey = `PAY_EVM_RPC${suffix === 'POL' ? '_POL' : ''}`;
   const confKey = `PAY_EVM_CONFIRMATIONS${suffix === 'POL' ? '_POL' : ''}`;
   if (args.contract) env[contractKey] = args.contract;
@@ -205,7 +205,7 @@ class LoopbackNode implements NodeLike {
 
   constructor(readonly contract: string, readonly hot: string) {}
 
-  /** «Игрок перевёл нам USDT»: событие в новом блоке. */
+  /** «Игрок перевёл нам USDC»: событие в новом блоке. */
   fund(to: string, amountRaw: bigint): string {
     this.head += 1;
     const from = this.hot.toLowerCase();
@@ -335,7 +335,7 @@ async function main(): Promise<number> {
   // `chainSpec` читает только нужные поля — отдаём им ровно их.
   const asEnv = env as unknown as Parameters<typeof chainSpec>[0];
 
-  console.log(`Сквозная проверка EVM-рельса USDT в сети «${env.PAY_CHAIN}» (флаг --chain, иначе PAY_CHAIN)`);
+  console.log(`Сквозная проверка EVM-рельса USDC в сети «${env.PAY_CHAIN}» (флаг --chain, иначе PAY_CHAIN)`);
   console.log(`режим: ${args.loopback ? 'loopback — локальная подставная нода' : 'сеть — реальная нода'}; отправка: ${args.send ? 'разрешена флагом --send' : 'нет (dry-run)'}`);
   console.log('');
 
@@ -395,7 +395,7 @@ async function main(): Promise<number> {
   report('адрес ↔ сеть', hot.startsWith('0x') ? 'ok' : 'fail',
     `PAY_HOT_ADDRESS=${hot} — форма 0x обязательна: T… в ${spec.label} остаётся валидным адресом, но это не наш кошелёк`);
 
-  // 4. В loopback прогон сам играет «игрок отправил USDT»: событие в блоке,
+  // 4. В loopback прогон сам играет «игрок отправил USDC»: событие в блоке,
   // газ на кошельке и балансы, которые читает план сбора.
   const loop = args.loopback ? new LoopbackNode(contract, hot) : null;
   if (loop) {
@@ -406,8 +406,8 @@ async function main(): Promise<number> {
     loop.decimalsValue = chainDecimals;
     loop.fund(player.address, microToRaw(args.amountMicro, chainDecimals));
     loop.setBalances({
-      // 1.5 USDT на «чужом» адресе: ровно столько, чтобы план сбора обязан был
-      // признать его собираемым (минимум вывода в EVM — 1 USDT).
+      // 1.5 USDC на «чужом» адресе: ровно столько, чтобы план сбора обязан был
+      // признать его собираемым (минимум сбора в EVM — 1 USDC).
       [OTHER]: { usdt: microToRaw(1_500_000, chainDecimals), bnb: 1n * 10n ** 17n },
       [player.address]: { usdt: 0n, bnb: 0n },
     });
@@ -438,10 +438,10 @@ async function main(): Promise<number> {
   if (nodeOk) {
     report('нода', nodeId === expectedId ? 'ok' : 'fail',
       `chainId=${nodeId} (ожидали ${expectedId} для ${spec.label}), последний блок ${head}`);
-    report('контракт USDT', BigInt(decimals || '0x0') > 0n ? 'ok' : 'fail',
+    report('контракт USDC', BigInt(decimals || '0x0') > 0n ? 'ok' : 'fail',
       BigInt(decimals || '0x0') > 0n
         ? `decimals() = ${Number(BigInt(decimals))} по ${contract}`
-        : `по ${contract} кода нет: токена в этой сети не существует (в тестнете USDT задеплойте сами и передайте --contract)`);
+        : `по ${contract} кода нет: токена в этой сети не существует (в тестнете USDC задеплойте сами и передайте --contract)`);
     const hotBnb = await node.balance(hot).catch(() => 0n);
     report(`${cfg.gasSymbol} на кошельке`, hotBnb > 0n ? 'ok' : 'skip',
       `${hotBnb} wei на ${hot}${hotBnb > 0n ? '' : ` — без тестового ${cfg.gasSymbol} настоящая отправка невозможна`}`);
@@ -499,7 +499,7 @@ async function main(): Promise<number> {
   // прогоном, иначе отчёт выглядит как находка в денежном контуре.
   const depStatus = verdict.status === 'fail' && !nodeOk && !args.loopback ? 'skip' : verdict.status;
   report('депозит → зачисление', depStatus,
-    `${nodeOk || args.loopback ? '' : 'нода недоступна → '}${verdict.reason}; баланс игрока ${formatUsdt(balanceAfterDeposit)} USDT, курсор ${scannedTo}, проходов ${passes}`);
+    `${nodeOk || args.loopback ? '' : 'нода недоступна → '}${verdict.reason}; баланс игрока ${formatUsdt(balanceAfterDeposit)} USD, курсор ${scannedTo}, проходов ${passes}`);
   report('чужие переводы', scanError ? 'skip' : orphan ? 'fail' : 'ok', scanError
     ? 'скан не удался — про сирот и чужие переводы ничего не известно'
     : `отброшено нодой/фильтром: ${rejected}, сирот (деньги без владельца): ${orphan}${orphan ? ' — это адрес без активной записи в pay_addresses: игроку нужен возврат' : ''}`);
@@ -525,7 +525,7 @@ async function main(): Promise<number> {
       const afterBuy = await payBalanceMicro(db, 'u_player');
       const okBuy = afterBuy === balanceSecond - order.priceMicro;
       report('покупка', okBuy && owned.length === 1 && again.duplicated ? 'ok' : 'fail',
-        `${order.productId} за ${formatUsdt(order.priceMicro)} USDT: баланс ${formatUsdt(balanceSecond)} → ${formatUsdt(afterBuy)}, прав ${owned.length}${owned[0]?.cosmetic ? ` (${owned[0].cosmetic})` : ''}, повтор того же ключа ${again.duplicated ? 'не списал второй раз' : 'СПИСАЛ ВТОРОЙ РАЗ'}`);
+        `${order.productId} за ${formatUsdt(order.priceMicro)} USD: баланс ${formatUsdt(balanceSecond)} → ${formatUsdt(afterBuy)}, прав ${owned.length}${owned[0]?.cosmetic ? ` (${owned[0].cosmetic})` : ''}, повтор того же ключа ${again.duplicated ? 'не списал второй раз' : 'СПИСАЛ ВТОРОЙ РАЗ'}`);
     } catch (e) {
       report('покупка', 'fail', `${e instanceof Error ? e.message : String(e)}`);
     }
@@ -550,7 +550,7 @@ async function main(): Promise<number> {
   let nonceLock: { nonce: number; key: string } | null = null;
 
   if (payoutMicro < minMicro) {
-    report('заявка на выплату', 'skip', `на балансе ${formatUsdt(balanceBeforePayout)} USDT, минимум вывода ${formatUsdt(minMicro)} USDT — заявку создать нечем`);
+    report('заявка на выплату', 'skip', `на балансе ${formatUsdt(balanceBeforePayout)} USD, минимум вывода ${formatUsdt(minMicro)} USD — заявку создать нечем`);
     report('транзакция выплаты', 'skip', 'нет заявки — собирать нечего');
   } else {
     const requested = await requestWithdrawal(db, {
@@ -562,7 +562,7 @@ async function main(): Promise<number> {
     }, Date.now() + 1);
     const count = await db.prepare("SELECT COUNT(*) AS n FROM pay_withdrawals WHERE user_id = 'u_player'").first<number>('n');
     report('заявка на выплату', Number(count ?? 0) === 1 && secondRequest.duplicated ? 'ok' : 'fail',
-      `${withdrawalId} на ${formatUsdt(payoutMicro)} USDT, статус ${requested.withdrawal.status}, повтор той же заявки: ${secondRequest.duplicated ? 'вторая строка не появилась' : 'ПОЯВИЛАСЬ ВТОРАЯ СТРОКА'}, всего заявок ${count}`);
+      `${withdrawalId} на ${formatUsdt(payoutMicro)} USD, статус ${requested.withdrawal.status}, повтор той же заявки: ${secondRequest.duplicated ? 'вторая строка не появилась' : 'ПОЯВИЛАСЬ ВТОРАЯ СТРОКА'}, всего заявок ${count}`);
     await approveWithdrawal(db, withdrawalId, Date.now());
     await reserveWithdrawal(db, withdrawalId, Date.now());
     // Резерв обязателен: без записи в журнал одна и та же монета могла бы уйти
@@ -683,7 +683,7 @@ async function main(): Promise<number> {
   });
   const noGas = plan.rows.filter((r) => r.blocker === 'bnb_missing').length;
   report('план сбора', plan.reason ? 'fail' : plan.totals.sweepableMicro > 0 || noGas > 0 ? 'ok' : 'skip',
-    `адресов ${plan.addresses}${plan.truncated ? ' (список обрезан лимитом)' : ''}: к сбору ${formatUsdt(plan.totals.sweepableMicro)} USDT, ниже минимума ${formatUsdt(plan.totals.belowMinMicro)} USDT, без газа ${noGas}, нужно занести ${plan.totals.gasNeededWei} wei ${cfg.gasSymbol}, один перевод ${plan.totals.feePerSweepWei} wei${plan.reason ? `, блокер ${plan.reason}` : ''}`);
+    `адресов ${plan.addresses}${plan.truncated ? ' (список обрезан лимитом)' : ''}: к сбору ${formatUsdt(plan.totals.sweepableMicro)} USDC, ниже минимума ${formatUsdt(plan.totals.belowMinMicro)} USDC, без газа ${noGas}, нужно занести ${plan.totals.gasNeededWei} wei ${cfg.gasSymbol}, один перевод ${plan.totals.feePerSweepWei} wei${plan.reason ? `, блокер ${plan.reason}` : ''}`);
 
   // 15. Учёт: остаток = зачислено − потрачено, цепочка хешей цела.
   const balanceEnd = await payBalanceMicro(db, 'u_player');
@@ -701,6 +701,81 @@ async function main(): Promise<number> {
   }).checks);
   report('реестр', ledger.brokenAt ? 'fail' : 'ok', `записей ${ledger.rows}, разрывов ${ledger.brokenAt ?? 'нет'}, сверок баланса с журналом: расхождений ${ledger.mismatches.length}`);
 
+  // 16. Автомат очереди. Кнопка «Отправить очередь» и cron `PAY_AUTORUN` вызывают
+  // ОДНУ функцию (`pay/evm/payoutSend.runEvmPayoutQueue`), и прогон обязан
+  // показать, что она проходит путь «газ → баланс кошелька → замок nonce →
+  // подпись → отправка → квитанция» сама, без админа. Смысл шага — не деньги, а
+  // «то, что мы включаем в бою, работает в этом же коде»: проверять отдельно
+  // кнопку и отдельно автомат — значит однажды обнаружить, что в cron проверку
+  // забыли.
+  if (!args.loopback || !loop) {
+    report('автомат очереди', 'skip', 'шаг прогоняется только в --loopback: в реальной сети он отправил бы перевод по-настоящему');
+  } else {
+    // 16.1. Уже отправленная заявка не должна оставаться в очереди: иначе
+    // «отправить всё» второй раз платит по тому же резерву.
+    const afterSend = await pendingPayoutQueue(db, [spec.chain], 5);
+    report('очередь после отправки', afterSend.length === 0 ? 'ok' : 'fail',
+      afterSend.length === 0
+        ? 'заявка, ушедшая в сеть, из очереди пропала: повтор кнопки платит только по новым `reserved`'
+        : `в очереди висит ${afterSend.length} строк после отправки (${afterSend.map((r) => r.id).join(', ')}) — «отправить всё» повторило бы платёж`);
+
+    // 16.2. Свежий резерв, который никто руками не трогал, — единственное, что
+    // автомат имеет право отправить.
+    const qMicro = minMicro;
+    const qRaw = microToRaw(qMicro, chainDecimals);
+    loop.fund(player.address, qRaw);
+    loop.mine(spec.confirmations + 1);
+    // Сканер обязана прогнать по новому окну: `applyEvmDeposits` зачисляет то, что
+    // уже лежит в `pay_chain_events`, а событие в неё кладёт именно `scanEvmBlocks`.
+    await scanEvmBlocks(db, {
+      rpc: node, contract, chain: spec.chain, confirmations: spec.confirmations,
+      addresses: scanAddresses, blocksPerPass: args.blocks,
+    }, Date.now());
+    await applyEvmDeposits(db, contract, Date.now(), 100, spec.chain);
+    const credited = await payBalanceMicro(db, 'u_player');
+    let queueId = '';
+    let queueReport = '';
+    let queueOk = false;
+    if (credited < qMicro) {
+      report('автомат очереди', 'skip', `зачислено ${formatUsdt(credited)} USD, на автомат нужно ${formatUsdt(qMicro)} USD — резерва не хватает`);
+    } else {
+      const q = await requestWithdrawal(db, {
+        userId: 'u_player', chain: spec.chain, address: player.address, amountMicro: qMicro, idemKey: 'rehearsal-wd-auto-1',
+      }, Date.now());
+      queueId = q.withdrawal.id;
+      await approveWithdrawal(db, queueId, Date.now());
+      await reserveWithdrawal(db, queueId, Date.now());
+      // Кошелёк обязан быть готов платить: иначе шаг закончится
+      // `hot_wallet_insufficient_usdt` и про «подпись и сеть» ничего не скажет.
+      loop.usdt.set(hot.toLowerCase(), (loop.usdt.get(hot.toLowerCase()) ?? 0n) + qRaw * 2n);
+      const queueEnv = {
+        ...env,
+        DB: db,
+        PAY_HOT_ADDRESS: hot,
+        // Только на время шага: в `buildEnv` эти флаги намеренно выключены, и
+        // прогон не имеет права притворяться включённым контуром вне loopback.
+        PAYMENTS_ENABLED: 'on', PAYOUTS_ENABLED: 'on', PAY_AUTORUN: 'on',
+        SIGNER: {}, SIGNER_TOKEN: 'rehearsal-loopback',
+      } as unknown as Parameters<typeof runEvmPayoutQueue>[0];
+      const report0 = await runEvmPayoutQueue(queueEnv, {
+        limit: 2,
+        deps: {
+          rpc: node as never,
+          signer: localSigner(hotKey, {
+            contract, chainIds: [chainId], maxTxMicro: Number(env.SIGNER_MAX_TX_MICRO ?? '100000000'),
+          }),
+        },
+      });
+      loop.mine(spec.confirmations);
+      const verified = await verifyPayout({ db, rpc: node as never, confirmations: spec.confirmations, withdrawalId: queueId, now: Date.now() });
+      const row = await db.prepare('SELECT status, txid FROM pay_withdrawals WHERE id = ?').bind(queueId).first<{ status: string; txid: string }>();
+      queueReport = formatPayoutQueueReport(report0);
+      queueOk = !report0.stopped && report0.sent === 1 && verified === 'confirmed' && row?.status === 'confirmed';
+      report('автомат очереди', queueOk ? 'ok' : 'fail',
+        `${queueReport}; заявка ${queueId} → ${row?.status ?? '?'}, txid ${row?.txid ? 'есть' : 'нет'}${queueOk ? ' — cron с `PAY_AUTORUN=on` прошёл бы этот же путь' : ''}`);
+    }
+  }
+
   return finish(cfg.gasSymbol);
 }
 
@@ -714,12 +789,19 @@ function finish(gasSymbol = 'BNB'): number {
   }
   console.log('');
   console.log(summary.headline);
-  console.log(`Газ — монета своей сети (${gasSymbol}); USDT — токен сети, а не нативка.`);
-  console.log('Путь целиком: адрес игрока → перевод USDT в сети → eth_getLogs → pay_chain_events → зачисление в pay_ledger → покупка → заявка → подпись → eth_sendRawTransaction → квитанция → confirmed.');
+  console.log(`Газ — монета своей сети (${gasSymbol}); USDC — токен сети, а не нативка.`);
+  console.log('Путь целиком: адрес игрока → перевод USDC в сети → eth_getLogs → pay_chain_events → зачисление в pay_ledger → покупка → заявка → подпись → eth_sendRawTransaction → квитанция → confirmed.');
   const sent = results.find((r) => r.step === 'отправка в сеть');
-  console.log(`Отправка в сеть: ${sent?.status === 'ok' ? 'была' : 'не была'}. Этот прогон не включает PAYOUTS_ENABLED/SWEEP_ENABLED и не платит реальные деньги: решение о флагах остаётся за владельцем.`);
+  console.log(`Отправка в сеть: ${sent?.status === 'ok' ? 'была' : 'не была'}. Этот прогон не включает PAYOUTS_ENABLED/SWEEP_ENABLED в окружении и не платит реальные деньги: решение о флагах остаётся за владельцем.`);
+  // Шаги прогона, которым флаги нужны по смыслу, включают их сами и только в
+  // loopback — врать про это в итоговой строке нельзя, иначе «прогон зелёный, а
+  // флаги выключены» читается как «автомат никто не трогал».
+  const auto = results.find((r) => r.step === 'автомат очереди');
+  if (auto?.status === 'ok') {
+    console.log('Шаг «автомат очереди» поднимал PAYOUTS_ENABLED + PAY_AUTORUN локально, на подставной ноде: в бою эти флаги не включают себя сами.');
+  }
   if (summary.skipped > 0) {
-    console.log('Непроверенное ногами (сеть/контракт/газ) не становится «OK» от того, что скрипт зелёный. Полный ответ — только в тестнете с задеплоенным токеном, тестовыми USDT у игрока и тестовой нативкой (BNB или POL) у кошелька.');
+    console.log('Непроверенное ногами (сеть/контракт/газ) не становится «OK» от того, что скрипт зелёный. Полный ответ — только в тестнете с задеплоенным токеном, тестовым USDC у игрока и тестовой нативкой (BNB или POL) у кошелька.');
   }
   return summary.exitCode;
 }

@@ -1,6 +1,6 @@
 // Финансовый Ledger Astra Pay.
 //
-// Отдельно от игрового Ledger мира: ASTRA и USDT не смешиваются никогда.
+// Отдельно от игрового Ledger мира: ASTRA и долларовый баланс не смешиваются.
 // Записи только добавляются; каждая содержит хеш предыдущей, поэтому задним
 // числом незаметно переписать историю не получится — та же схема, что уже
 // работает в игре (`world/ledger.ts`), но для денег.
@@ -8,11 +8,12 @@
 // Инварианты:
 //   * `delta` — целое и не ноль; сумма всех `delta` игрока и есть его баланс;
 //   * `idem_key` уникален: одна и та же операция не может попасть дважды;
-//   * зачисление депозита, запись в журнал и аудит идут одной пачкой (`batch`
-//     в D1 атомарен), поэтому «половины» операции не бывает.
+//   * зачисление депозита, запись в журнал, метаданные актива и аудит идут одной
+//     пачкой (`batch` в D1 атомарен), поэтому «половины» операции не бывает.
 
 import { sha256Hex } from '../shared/sha256';
 import { formatMicroUsdt } from './tron/amount';
+import type { PayChain } from './units';
 
 export const PAY_GENESIS = '0'.repeat(64);
 
@@ -29,6 +30,8 @@ export interface PayLedgerInput {
 
 /** Каноническая строка для хеша. Порядок полей менять нельзя — сломается сверка. */
 export function payCanonical(input: PayLedgerInput, prevHash: string): string {
+  // Historical ledger denomination remains USDT for hash/schema compatibility.
+  // The actual inbound token/network is recorded in immutable pay_deposit_metadata.
   return prevHash + JSON.stringify([
     input.userId, 'USDT', input.delta, input.reason, input.sourceRef ?? '', input.idemKey, input.createdAt,
   ]);
@@ -120,6 +123,10 @@ export interface DepositCreditInput {
   address: string;
   amountMicro: number;
   confirmations?: number;
+  /** Actual on-chain token/network; defaults preserve direct legacy TRON callers. */
+  chain?: PayChain;
+  asset?: 'USDT' | 'USDC';
+  network?: '' | 'nile' | 'mainnet';
 }
 
 export interface DepositCreditResult {
@@ -132,8 +139,9 @@ export interface DepositCreditResult {
 /**
  * Зачислить депозит ровно один раз.
  *
- * Ключ идемпотентности — `dep:<txid>:<event_index>`. Депозит, запись в журнал и
- * строка аудита попадают в одну пачку: либо всё, либо ничего.
+ * TRON сохраняет исторический ключ `dep:<txid>:<event_index>`; новые EVM-события
+ * получают `dep:<chain>:<txid>:<event_index>`. Депозит, сеть/актив и аудит
+ * записываются атомарно, а `source_ref` и алгоритм хеширования не меняются.
  */
 export async function creditDeposit(
   db: D1Database,
@@ -143,14 +151,36 @@ export async function creditDeposit(
   if (!input.txid || !Number.isInteger(input.eventIndex) || input.eventIndex < 0) throw new Error('bad_event');
   if (!Number.isSafeInteger(input.amountMicro) || input.amountMicro <= 0) throw new Error('bad_amount');
 
-  const idemKey = `dep:${input.txid}:${input.eventIndex}`;
-  const existing = await db.prepare('SELECT hash FROM pay_ledger WHERE idem_key = ?')
-    .bind(idemKey).first<{ hash: string }>('hash');
+  const chain = input.chain ?? 'tron';
+  const asset = input.asset ?? 'USDT';
+  const network = input.network ?? '';
+  if ((asset === 'USDC' && chain === 'tron') || (asset === 'USDT' && chain !== 'tron')) {
+    throw new Error('bad_deposit_asset');
+  }
+  if (network !== '' && network !== 'nile' && network !== 'mainnet') throw new Error('bad_deposit_network');
+
+  // Keep the exact legacy TRON key forever. New EVM deposits are chain-scoped,
+  // so equal transaction hashes/log indexes on BNB and Polygon cannot collide.
+  const idemKey = chain === 'tron'
+    ? `dep:${input.txid}:${input.eventIndex}`
+    : `dep:${chain}:${input.txid}:${input.eventIndex}`;
+  let existing = await db.prepare('SELECT hash FROM pay_ledger WHERE idem_key = ?')
+    .bind(idemKey).first<{ hash: string }>();
+  if (!existing && chain !== 'tron') {
+    // Before this migration, EVM deposits used the global legacy key. Match it
+    // only through the chain-scoped pay_deposits row, never by hash alone.
+    existing = await db.prepare(
+      `SELECT l.hash FROM pay_deposits d JOIN pay_ledger l
+         ON l.idem_key = 'dep:' || d.txid || ':' || d.event_index
+        AND l.user_id = d.user_id
+       WHERE d.chain = ? AND d.txid = ? AND d.event_index = ? AND d.user_id = ?`,
+    ).bind(chain, input.txid, input.eventIndex, input.userId).first<{ hash: string }>();
+  }
   if (existing) {
     return {
       credited: false,
       duplicated: true,
-      hash: String(existing),
+      hash: String(existing.hash),
       balanceMicro: await payBalanceMicro(db, input.userId),
     };
   }
@@ -168,56 +198,61 @@ export async function creditDeposit(
   // Голова перечитывается на каждой попытке: если параллельное начисление успело
   // встать в цепь, наша запись обязана встать после него, а не рядом с ним.
   for (let attempt = 0; attempt < LEDGER_ATTEMPTS; attempt += 1) {
-  const prev = await payLedgerHead(db);
-  hash = sha256Hex(payCanonical(entry, prev));
+    const prev = await payLedgerHead(db);
+    hash = sha256Hex(payCanonical(entry, prev));
 
-  try {
-    await db.batch([
-      db.prepare(
-        `INSERT INTO pay_deposits (id, txid, event_index, user_id, address, amount_micro, confirmations, status, credited_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'credited', ?, ?)
-         ON CONFLICT (txid, event_index) DO NOTHING`,
-      ).bind(
-        `dep_${input.txid}_${input.eventIndex}`, input.txid, input.eventIndex, input.userId, input.address,
-        input.amountMicro, input.confirmations ?? 0, now, now,
-      ),
-      db.prepare(
-        `INSERT INTO pay_ledger (id, user_id, asset, delta, reason, source_ref, idem_key, prev_hash, hash, created_at)
-         VALUES (?, ?, 'USDT', ?, 'deposit', ?, ?, ?, ?, ?)`,
-      ).bind(
-        `pl_${hash.slice(0, 24)}`, input.userId, input.amountMicro, entry.sourceRef, idemKey, prev, hash, now,
-      ),
-      db.prepare(
-        'INSERT INTO pay_audit_log (id, actor, action, target, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-      ).bind(
-        `au_${hash.slice(0, 24)}`, 'monitor', 'deposit_credited', input.userId,
-        JSON.stringify({ txid: input.txid, eventIndex: input.eventIndex, amountMicro: input.amountMicro }), now,
-      ),
-    ]);
+    try {
+      await db.batch([
+        db.prepare(
+          `INSERT INTO pay_deposits (id, chain, txid, event_index, user_id, address, amount_micro, confirmations, status, credited_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'credited', ?, ?)
+           ON CONFLICT (chain, txid, event_index) DO NOTHING`,
+        ).bind(
+          `dep_${chain}_${input.txid}_${input.eventIndex}`, chain, input.txid, input.eventIndex, input.userId,
+          input.address, input.amountMicro, input.confirmations ?? 0, now, now,
+        ),
+        db.prepare(
+          `INSERT INTO pay_deposit_metadata (txid, event_index, chain, asset, network, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT (chain, txid, event_index) DO NOTHING`,
+        ).bind(input.txid, input.eventIndex, chain, asset, network, now),
+        db.prepare(
+          `INSERT INTO pay_ledger (id, user_id, asset, delta, reason, source_ref, idem_key, prev_hash, hash, created_at)
+           VALUES (?, ?, 'USDT', ?, 'deposit', ?, ?, ?, ?, ?)`,
+        ).bind(
+          `pl_${hash.slice(0, 24)}`, input.userId, input.amountMicro, entry.sourceRef, idemKey, prev, hash, now,
+        ),
+        db.prepare(
+          'INSERT INTO pay_audit_log (id, actor, action, target, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        ).bind(
+          `au_${hash.slice(0, 24)}`, 'monitor', 'deposit_credited', input.userId,
+          JSON.stringify({ txid: input.txid, eventIndex: input.eventIndex, amountMicro: input.amountMicro, chain, asset, network }), now,
+        ),
+      ]);
 
-    return {
-      credited: true,
-      duplicated: false,
-      hash,
-      balanceMicro: await payBalanceMicro(db, input.userId),
-    };
-  } catch (e) {
-    // Гонка: параллельный запрос успел зачислить тот же депозит.
-    const again = await db.prepare('SELECT hash FROM pay_ledger WHERE idem_key = ?')
-      .bind(idemKey).first<{ hash: string }>('hash');
-    if (again) {
       return {
-        credited: false,
-        duplicated: true,
-        hash: String(again),
+        credited: true,
+        duplicated: false,
+        hash,
         balanceMicro: await payBalanceMicro(db, input.userId),
       };
+    } catch (e) {
+      // Гонка: параллельный запрос успел зачислить тот же депозит.
+      const again = await db.prepare('SELECT hash FROM pay_ledger WHERE idem_key = ?')
+        .bind(idemKey).first<{ hash: string }>('hash');
+      if (again) {
+        return {
+          credited: false,
+          duplicated: true,
+          hash: String(again),
+          balanceMicro: await payBalanceMicro(db, input.userId),
+        };
+      }
+      // Депозит другой, а место в цепи занято — пробуем встать после того, кто
+      // успел раньше. Всё остальное идёт наверх.
+      if (isLedgerForkError(e)) continue;
+      throw e;
     }
-    // Депозит другой, а место в цепи занято — пробуем встать после того, кто
-    // успел раньше. Всё остальное идёт наверх.
-    if (isLedgerForkError(e)) continue;
-    throw e;
-  }
   }
 
   throw new Error('ledger_busy:deposit_credit');
@@ -281,27 +316,67 @@ export async function verifyPayLedger(db: D1Database): Promise<PayLedgerReport> 
  */
 export function depositTxidFromRef(ref: string | null | undefined): string {
   const raw = String(ref ?? '');
-  if (!raw.startsWith('dep:')) return '';
-  const txid = raw.slice(4).split(':')[0] ?? '';
+  const parts = raw.split(':');
+  // Accept the historical `txid:event`, the old `dep:txid:event`, and a
+  // chain-scoped `dep:bsc|polygon:txid:event` source_ref without rewriting rows.
+  const chainTag = parts[1] === 'tron' || parts[1] === 'bsc' || parts[1] === 'polygon';
+  const txid = parts[0] === 'dep' ? (chainTag ? parts[2] ?? '' : parts[1] ?? '') : parts[0] ?? '';
   return /^[0-9a-fA-F]{64}$/.test(txid) ? txid : '';
 }
 
-export async function payHistory(
-  db: D1Database,
-  userId: string,
-  limit = 50,
-): Promise<{ delta: number; reason: PayReason; ref: string; amount: string; createdAt: number }[]> {
+export interface PayHistoryRow {
+  delta: number;
+  reason: PayReason;
+  ref: string;
+  amount: string;
+  createdAt: number;
+  /** Actual deposit metadata; null for non-deposit operations. */
+  chain: PayChain | null;
+  asset: 'USD' | 'USDT' | 'USDC';
+  /** Empty only for historical deposits that predate network metadata. */
+  network: '' | 'nile' | 'mainnet';
+}
+
+export async function payHistory(db: D1Database, userId: string, limit = 50): Promise<PayHistoryRow[]> {
   const { results } = await db.prepare(
-    `SELECT delta, reason, source_ref, created_at FROM pay_ledger
-     WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    `SELECT l.delta, l.reason, l.source_ref, l.created_at,
+            m.chain AS metadata_chain, m.asset AS metadata_asset, m.network AS metadata_network,
+            d.chain AS deposit_chain, a.chain AS address_chain
+       FROM pay_ledger l
+       LEFT JOIN pay_deposits d
+         ON l.reason = 'deposit' AND l.user_id = d.user_id
+        AND l.source_ref = d.txid || ':' || d.event_index
+        AND l.created_at = d.created_at
+        AND (
+          l.idem_key = 'dep:' || d.txid || ':' || d.event_index
+          OR l.idem_key = 'dep:' || d.chain || ':' || d.txid || ':' || d.event_index
+        )
+       LEFT JOIN pay_deposit_metadata m
+         ON m.chain = d.chain AND m.txid = d.txid AND m.event_index = d.event_index
+       LEFT JOIN pay_addresses a ON a.address = d.address
+      WHERE l.user_id = ? ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?`,
   ).bind(userId, Math.max(1, Math.min(200, Math.trunc(limit)))).all<{
-    delta: number; reason: PayReason; source_ref: string; created_at: number;
+    delta: number;
+    reason: PayReason;
+    source_ref: string;
+    created_at: number;
+    metadata_chain: PayChain | null;
+    metadata_asset: 'USDT' | 'USDC' | null;
+    metadata_network: '' | 'nile' | 'mainnet' | null;
+    deposit_chain: PayChain | null;
+    address_chain: PayChain | null;
   }>();
-  return (results ?? []).map((row) => ({
-    delta: Number(row.delta),
-    reason: row.reason,
-    ref: row.source_ref,
-    amount: formatMicroUsdt(Number(row.delta)),
-    createdAt: Number(row.created_at),
-  }));
+  return (results ?? []).map((row) => {
+    const isDeposit = row.reason === 'deposit';
+    return {
+      delta: Number(row.delta),
+      reason: row.reason,
+      ref: row.source_ref,
+      amount: formatMicroUsdt(Number(row.delta)),
+      createdAt: Number(row.created_at),
+      chain: isDeposit ? row.metadata_chain ?? row.deposit_chain ?? row.address_chain ?? 'tron' : null,
+      asset: isDeposit ? row.metadata_asset ?? 'USDT' : 'USD',
+      network: isDeposit ? row.metadata_network ?? '' : '',
+    };
+  });
 }

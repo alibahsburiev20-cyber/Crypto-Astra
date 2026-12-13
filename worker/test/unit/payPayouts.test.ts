@@ -16,6 +16,7 @@ import { hexToBase58 } from '../../src/pay/tron/address';
 
 const ALICE = hexToBase58('41' + '11'.repeat(20));
 const BOB_ADDR = hexToBase58('41' + '22'.repeat(20));
+const BOB_EVM = `0x${'22'.repeat(20)}`;
 const TX = (n: string) => n.repeat(64).slice(0, 64);
 const T0 = 1_700_000_000_000;
 
@@ -121,6 +122,25 @@ describe('заявка на выплату', () => {
 
     await expect(failWithdrawal(db, withdrawal.id, 'ещё раз', T0 + 4)).rejects.toThrow(/bad_transition/);
     expect(await payBalanceMicro(db, 'u1')).toBe(10_000_000);
+  });
+
+  it('fail не возвращает резерв после появления txid ни на EVM, ни на TRON', async () => {
+    for (const chain of ['bsc', 'tron'] as const) {
+      const db = await funded(10_000_000);
+      const { withdrawal } = await requestWithdrawal(db, {
+        userId: 'u1', chain, address: chain === 'tron' ? BOB_ADDR : BOB_EVM,
+        amountMicro: 6_000_000, idemKey: `broadcast-${chain}`,
+      }, T0);
+      await approveWithdrawal(db, withdrawal.id, T0 + 1);
+      await reserveWithdrawal(db, withdrawal.id, T0 + 2);
+      await markBroadcast(db, withdrawal.id, { txid: chain === 'tron' ? TX('d') : TX('b'), attempt: 1 }, T0 + 3);
+
+      await expect(failWithdrawal(db, withdrawal.id, 'RPC timeout is not proof', T0 + 4))
+        .rejects.toMatchObject({ code: 'broadcast_pending' });
+      expect(await payBalanceMicro(db, 'u1')).toBe(4_000_000);
+      expect((await db.prepare('SELECT status FROM pay_withdrawals WHERE id = ?').bind(withdrawal.id)
+        .first<string>('status'))).toBe('broadcasting');
+    }
   });
 
   it('суточный лимит не даёт вывести всё за один день', async () => {

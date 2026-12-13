@@ -10,7 +10,7 @@ import {
   evmAddressFromPrivateKey, evmAddressFromPublicKey, isEvmAddress, toChecksumAddress,
 } from '../../src/pay/evm/address';
 import { deriveEvmKey } from '../../src/pay/evm/derivation';
-import { BSC_MAINNET, BSC_TESTNET, evmReady, evmUsdtContract } from '../../src/pay/evm/config';
+import { BNB_MAINNET, BNB_TESTNET, evmReady, evmUsdcContract } from '../../src/pay/evm/config';
 import { publicKeyFromPrivate } from '../../src/pay/crypto/secp256k1';
 
 describe('keccak256 — основа адреса', () => {
@@ -104,21 +104,21 @@ describe('вывод ключей игроков для BSC', () => {
 });
 
 describe('конфигурация сети', () => {
-  it('mainnet — настоящий BSC и контракт BSC-USD', () => {
-    expect(BSC_MAINNET.chainId).toBe(56);
-    expect(BSC_MAINNET.usdt).toBe('0x55d398326f99059fF775485246999027B3197955');
+  it('mainnet — BNB Chain с закреплённым Binance-Peg USDC', () => {
+    expect(BNB_MAINNET.chainId).toBe(56);
+    expect(BNB_MAINNET.usdc).toBe('0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d');
     expect(evmReady('mainnet')).toBe(true);
   });
 
-  it('тестнет без явного контракта не принимает деньги', () => {
-    expect(BSC_TESTNET.chainId).toBe(97);
+  it('тестнет без явного USDC-контракта не принимает деньги', () => {
+    expect(BNB_TESTNET.chainId).toBe(97);
     expect(evmReady('nile')).toBe(false);
     expect(evmReady('nile', '0x337610d27c682E347C9cD60BD4b3b107C9d34dDd')).toBe(true);
   });
 
-  it('контракт из конфигурации важнее стандартного', () => {
+  it('mainnet контракт зафиксирован, кастомный адрес разрешён только на тестнете', () => {
     const custom = '0x1111111111111111111111111111111111111111';
-    expect(evmUsdtContract('mainnet', custom)).toBe(custom);
-    expect(evmUsdtContract('mainnet', '')).toBe(BSC_MAINNET.usdt);
+    expect(evmUsdcContract('mainnet', custom)).toBe(BNB_MAINNET.usdc);
+    expect(evmUsdcContract('nile', custom)).toBe(custom);
   });
 });

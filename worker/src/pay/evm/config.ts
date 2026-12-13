@@ -1,18 +1,13 @@
-// Конфигурация EVM-сетей, через которые мы принимаем и отправляем USDT.
+// Конфигурация EVM-сетей, принимающих USDC и отправляющих выплаты из USD-баланса.
 //
-// Одна запись = одна сеть. Всё, что отличается между сетями, живёт здесь:
-// `chainId`, адрес контракта USDT, публичный RPC, эксплорер и число
-// подтверждений. Число подтверждений — не косметика: в EVM «последний блок»
-// может исчезнуть вместе с реоргом, а для Polygon это особенно дорого (он
-// делился на цепочки чаще, чем BSC), поэтому там порог в несколько раз выше.
+// Одна запись = одна сеть: chainId, точный токен-контракт, RPC, эксплорер и
+// число подтверждений. Депозиты — только USDC Transfer на BNB Chain и Polygon;
+// старые TRON/USDT-контракты не используются сканером.
 //
-// Почему BNB и Polygon, а не что-то ещё: secp256k1 и EIP-1559 у нас уже есть
-// (TRON их использовал), формат адреса `0x…` общий, USDT в обеих сетях — обычный
-// ERC-20 `transfer(address,uint256)`, а комиссия — доли цента. TRON стоил 3–5 $
-// за перевод ровно потому, что там газ платят в TRX по тарифу сети.
-//
-// USDT в BNB Chain — Binance-Peg (BSC-USD, 18 знаков), в Polygon — USDT0
-// (6 знаков). Для игрока разницы нет, для нас знак в шкале — да: см. `pay/units.ts`.
+// BNB Chain использует Binance-Peg USDC (18 знаков), Polygon — native USDC
+// (6 знаков). Оба нормализуются в один USD-credit баланс с точностью 6 знаков;
+// см. `pay/units.ts`. У BNB-токена другая эмиссия/кастодиальная модель, чем у
+// Circle-native USDC, поэтому в интерфейсе всегда показываем точный контракт.
 
 import type { PayNetwork } from '../flags';
 import type { PayChain } from '../units';
@@ -28,12 +23,8 @@ export interface EvmNetwork {
   chainId: number;
   /** JSON-RPC эндпоинт. Ключ не нужен: мы читаем и отправляем подписанное. */
   rpc: string;
-  /**
-   * Контракт USDT. Пустая строка — сеть не настроена, деньги не принимаем:
-   * в тестнетах общий USDT отсутствует, «угаданный» адрес означал бы приём
-   * чужого токена за деньги.
-   */
-  usdt: string;
+  /** Контракт USDC. В тестнетах общий токен отсутствует: адрес обязан задаваться явно. */
+  usdc: string;
   explorer: string;
   /** Сколько подтверждений ждём, прежде чем считать деньги пришедшими. */
   confirmations: number;
@@ -57,16 +48,16 @@ export const EVM_CHAINS: readonly EvmChainMeta[] = [
   {
     key: 'bnb',
     chain: 'bsc',
-    label: 'BNB Smart Chain (BEP-20)',
-    labelTestnet: 'BSC testnet (chainId 97)',
+    label: 'BNB Chain · Binance-Peg USDC (BEP-20)',
+    labelTestnet: 'BSC testnet (chainId 97; test USDC)',
     explorerName: 'BscScan',
     explorerNameTestnet: 'BscScan (testnet)',
   },
   {
     key: 'polygon',
     chain: 'polygon',
-    label: 'Polygon PoS (USDT0)',
-    labelTestnet: 'Polygon Amoy (chainId 80002)',
+    label: 'Polygon PoS · native USDC',
+    labelTestnet: 'Polygon Amoy (chainId 80002; test USDC)',
     explorerName: 'PolygonScan',
     explorerNameTestnet: 'PolygonScan (Amoy)',
   },
@@ -86,30 +77,26 @@ export function evmMetaByChain(chain: PayChain): EvmChainMeta | null {
 export const BNB_MAINNET: EvmNetwork = {
   chainId: 56,
   rpc: 'https://bsc-dataseed.bnbchain.org',
-  // BSC-USD (Binance-Peg). Другой контракт = другие деньги, поэтому адрес фиксирован.
-  usdt: '0x55d398326f99059fF775485246999027B3197955',
+  // Binance-Peg USD Coin (BEP-20, 18 decimals).
+  usdc: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d',
   explorer: 'https://bscscan.com',
   confirmations: 15,
 };
 
-/** BNB Smart Chain, testnet (chainId 97). Тестового USDT нет — контракт свой. */
+/** BNB Smart Chain, testnet (chainId 97). Общего USDC нет — контракт задаётся явно. */
 export const BNB_TESTNET: EvmNetwork = {
   chainId: 97,
   rpc: 'https://bsc-testnet-rpc.publicnode.com',
-  usdt: '',
+  usdc: '',
   explorer: 'https://testnet.bscscan.com',
   confirmations: 3,
 };
 
-/**
- * Polygon PoS, mainnet. USDT здесь — USDT0 (LayerZero OFT), 6 знаков, тот же
- * адрес, что был у bridged-версии: контракт не менялся при переходе на USDT0,
- * менялся только стандарт.
- */
+/** Polygon PoS mainnet. Circle native USDC, 6 decimals. */
 export const POLYGON_MAINNET: EvmNetwork = {
   chainId: 137,
   rpc: 'https://polygon-rpc.com',
-  usdt: '0xc2132D05D31c914a87C6611C10748AEb04B58e8F',
+  usdc: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359',
   explorer: 'https://polygonscan.com',
   // Реорги в Polygon стоят дороже, чем в BSC: 15 блоков по 2 секунды — это 30
   // секунд, за которые цепочка ещё может перестроиться. 64 ≈ 2 минуты.
@@ -120,7 +107,7 @@ export const POLYGON_MAINNET: EvmNetwork = {
 export const POLYGON_TESTNET: EvmNetwork = {
   chainId: 80002,
   rpc: 'https://rpc-amoy.polygon.technology',
-  usdt: '',
+  usdc: '',
   explorer: 'https://amoy.polygonscan.com',
   confirmations: 12,
 };
@@ -140,7 +127,7 @@ export function evmChainId(key: EvmNetworkKey, testnet: boolean): number {
 }
 
 /**
- * Сеть по её числу. `null` — если числа нет в списке: шкала USDT зависит от
+ * Сеть по её числу. `null` — если числа нет в списке: шкала USDC зависит от
  * сети (18 в BNB, 6 в Polygon), и «не угадали» здесь означает «зачислили в
  * миллион раз меньше», а не «опечатались в отчёте».
  */
@@ -154,39 +141,27 @@ export function evmKeyByChainId(chainId: number): EvmNetworkKey | null {
 }
 
 /**
- * Контракт USDT для сети.
- *
- * Порядок переопределения: сначала `PAY_EVM_CONTRACT_<СЕТЬ>` (когда сетей две,
- * общая переменная означала бы «контракт от Polygon в слоте BNB»), затем
- * легаси-`PAY_EVM_CONTRACT` (одна сеть — старая конфигурация продолжает
- * работать), затем значение по умолчанию для этой сети.
+ * Контракт USDC для сети. USDT-переменные намеренно НЕ читаются: после перехода
+ * они могли бы незаметно направить сканер обратно на старый токен.
  */
-export function evmUsdtContract(
+export function evmUsdcContract(
   key: EvmNetworkKey | PayNetwork,
   testnet?: boolean | string,
   env: Record<string, string | undefined> = {},
 ): string {
-  // Совместимость со старой сигнатурой `evmUsdtContract(network, configured)`.
-  // `configured === undefined` (аргумента не было) — «значения по умолчанию»,
-  // `''` — «контракт намеренно не задан». Различать их обязано: иначе вызов
-  // `evmReady('mainnet')` читает тестнет-пустоту и говорит «сеть не готова».
   if (key === 'mainnet' || key === 'nile') {
-    return evmUsdtContractLegacy(key as PayNetwork, typeof testnet === 'string' ? testnet : undefined);
+    return evmUsdcContractLegacy(key as PayNetwork, typeof testnet === 'string' ? testnet : undefined);
   }
   const isTest = testnet === true || isTestnetName(testnet);
   const net = key as EvmNetworkKey;
-  const perChain = String(env[legacySuffix(net) === 'POL' ? 'PAY_EVM_CONTRACT_POL' : 'PAY_EVM_CONTRACT_BNB'] ?? '').trim();
+  // Mainnet contract identity is fixed to the reviewed allowlist. Runtime
+  // overrides are permitted only on testnets, where each rehearsal owns its token.
+  if (!isTest) return evmNetwork(net, false).usdc;
+  const perChain = String(env[`PAY_USDC_CONTRACT_${legacySuffix(net)}`] ?? '').trim();
   if (perChain) return perChain;
-  // Переменная без суффикса сети — историческая: она описывает ту единственную
-  // EVM-сеть, что была до Polygon, то есть BNB. Отдавать её Polygon значило бы
-  // «сканировать контракт BNB в Polygon» — переводы не нашлись бы никогда, и
-  // молча. Для Polygon обязателен `PAY_EVM_CONTRACT_POL`.
-  const legacy = isBnb(net) ? String(env.PAY_EVM_CONTRACT ?? '').trim() : null;
-  // Только `undefined` означает «переменной нет». Пустая строка — это «контракт
-  // намеренно не задан», и приём обязан выключиться, а не тихо подхватить
-  // стандартный адрес сети.
-  if (legacy !== null) return legacy || evmNetwork(net, isTest).usdt;
-  return evmNetwork(net, isTest).usdt;
+  // The short testnet override is BNB-only; never place a BNB token in Polygon.
+  const legacy = isBnb(net) ? String(env.PAY_USDC_CONTRACT ?? '').trim() : '';
+  return legacy;
 }
 
 /** `true` для BNB: она — «легаси»-сеть, переменные без суффикса относятся к ней. */
@@ -202,7 +177,7 @@ function legacySuffix(key: EvmNetworkKey): 'BNB' | 'POL' {
 /** RPC сети. Свой эндпоинт обязателен на проде: публичный узел режет `eth_getLogs`. */
 export function evmRpcUrl(key: EvmNetworkKey, testnet: boolean, env: Record<string, string | undefined> = {}): string {
   const perChain = String(env[`PAY_EVM_RPC_${legacySuffix(key)}`] ?? '').trim();
-  // См. `evmUsdtContract`: общий RPC без суффикса — это узел BNB. Смотреть
+  // Общий RPC без суффикса — это узел BNB. Смотреть
   // Polygon через BSC-ноду — значит «сеть отвечает, а наших событий нет».
   const legacy = isBnb(key) ? String(env.PAY_EVM_RPC ?? '').trim() : '';
   return perChain || legacy || evmNetwork(key, testnet).rpc;
@@ -225,7 +200,7 @@ export function evmReady(key: EvmNetworkKey | PayNetwork, testnet?: boolean | st
   // Старый вызов `evmReady('mainnet' | 'nile', configured)` идёт через
   // legacy-обёртку: иначе «mainnet» утонул бы в тестнет-значениях.
   if (key === 'mainnet' || key === 'nile') return evmReadyLegacy(key as PayNetwork, typeof testnet === 'string' ? testnet : undefined);
-  return /^0x[0-9a-fA-F]{40}$/.test(evmUsdtContract(key, testnet, env));
+  return /^0x[0-9a-fA-F]{40}$/.test(evmUsdcContract(key, testnet, env));
 }
 
 /**
@@ -243,17 +218,17 @@ function isTestnetName(value: unknown): boolean {
   return String(value).trim().toLowerCase() !== 'mainnet';
 }
 
-/** Старый вызов `evmUsdtContract(PAY_NETWORK, configured)` — одна сеть на воркер. */
-export function evmUsdtContractLegacy(networkOrTestnet: PayNetwork | boolean, configured?: string): string {
+/** Совместимый вызов «среда + настроенный контракт» для BNB. */
+export function evmUsdcContractLegacy(networkOrTestnet: PayNetwork | boolean, configured?: string): string {
   const testnet = typeof networkOrTestnet === 'boolean' ? networkOrTestnet : isTestnetName(networkOrTestnet);
   const env: Record<string, string | undefined> = {};
-  if (configured !== undefined) env.PAY_EVM_CONTRACT = String(configured);
-  return evmUsdtContract('bnb', testnet, env);
+  if (configured !== undefined) env.PAY_USDC_CONTRACT = String(configured);
+  return evmUsdcContract('bnb', testnet, env);
 }
 
-/** Старый вызов `evmReady(PAY_NETWORK, configured)`. */
+/** Совместимый вызов `evmReady(PAY_NETWORK, configured)`. */
 export function evmReadyLegacy(networkOrTestnet: PayNetwork | boolean, configured?: string): boolean {
-  return /^0x[0-9a-fA-F]{40}$/.test(evmUsdtContractLegacy(networkOrTestnet, configured));
+  return /^0x[0-9a-fA-F]{40}$/.test(evmUsdcContractLegacy(networkOrTestnet, configured));
 }
 
 /**

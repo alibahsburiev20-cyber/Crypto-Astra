@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex">
-  <title>Astra Pay — баланс USDT и магазин косметики</title>
-  <meta name="description" content="Магазин косметики Crypto Astra: корпуса, значки и разовые услуги за USDT. Только внешний вид — без влияния на игру. Реальные выплаты выключены.">
+  <title>Astra Pay — USD-баланс и магазин косметики</title>
+  <meta name="description" content="Магазин косметики Crypto Astra: пополнение USDC, корпуса, значки и разовые услуги. Только внешний вид — без влияния на игру. Реальные выплаты выключены.">
   <link rel="icon" type="image/png" href="/icons/currency/astra.png">
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/pay.css">
 </head>
-<body class="pool-page">
+<body class="pool-page" data-pay-page>
   <div class="stars" aria-hidden="true"></div>
 
   <header class="brandbar">
@@ -54,8 +54,16 @@
 
     <section class="pay-section" aria-labelledby="pay-deposit-title">
       <h3 id="pay-deposit-title" data-i18n="deposit.title">Пополнить баланс</h3>
-      <p class="pay-muted" data-i18n="deposit.lead">Пополнение идёт переводом USDT на личный адрес игрока. Адрес выдаётся один раз на сеть и не меняется: по нему сервер узнаёт, чей это перевод. Сеть указана под адресом — другая сеть или другая монета не дойдут, а адрес каждой сети свой.</p>
-      <div class="pay-chains" data-pay="chains" role="group" aria-label="Сеть USDT" hidden></div>
+      <p class="pay-muted" data-i18n="deposit.lead">Пополнение — перевод USDC на личный адрес игрока. Адрес выдаётся один раз на сеть и не меняется: по нему сервер узнаёт, чей это перевод. Перед отправкой проверьте сеть и контракт под адресом: другой токен или сеть не будут зачислены.</p>
+      <div class="pay-method" data-pay="method" aria-label="Валюта и сеть пополнения" hidden>
+        <span class="pay-method-token">
+          <img src="/icons/currency/usdc.png" alt="" width="28" height="28">
+          <b data-pay="asset">USDC</b>
+        </span>
+        <span class="pay-method-arrow" aria-hidden="true">в сети</span>
+        <span class="pay-method-network" data-pay="method-network">Сеть загружается…</span>
+      </div>
+      <div class="pay-chains" data-pay="chains" role="group" aria-label="Сеть USDC" hidden></div>
       <div class="pay-deposit">
         <p class="pay-address" data-pay="address" data-i18n="deposit.address">Войдите в игру, чтобы получить адрес.</p>
         <div class="pay-actions">
@@ -72,6 +80,56 @@
           </div>
         </div>
         <p class="pay-muted" data-pay="deposit-note" data-i18n="deposit.note">Сеть и токен — под адресом.</p>
+      </div>
+    </section>
+
+    <section class="pay-section pay-withdraw-section" aria-labelledby="pay-withdraw-title">
+      <div class="pay-withdraw-shell">
+        <div class="pay-withdraw-intro">
+          <span class="pay-withdraw-kicker" data-i18n="withdrawal.kicker">Заявка на вывод</span>
+          <h3 id="pay-withdraw-title" data-i18n="withdrawal.title">Вывод на кошелёк</h3>
+          <p class="pay-muted" data-i18n="withdrawal.lead">Заявку можно будет создать на средства USD-баланса, сформированного депозитами.</p>
+          <div class="pay-withdraw-art" aria-hidden="true">
+            <img src="/sprites/pay/withdrawal-wallet.png" alt="" width="256" height="256" loading="lazy" decoding="async">
+          </div>
+          <p class="pay-withdraw-disclaimer" data-i18n="withdrawal.disclaimer">Отправка формы создаёт только заявку. Это не перевод в блокчейне и не обещание выплаты.</p>
+        </div>
+
+        <div class="pay-withdraw-panel">
+          <p class="pay-withdraw-status" data-pay="withdraw-status" data-state="checking" role="status" aria-live="polite" data-i18n="withdrawal.statusChecking">Проверяем, принимаются ли заявки…</p>
+          <div class="pay-withdraw-balance">
+            <span data-i18n="withdrawal.balance">Баланс аккаунта</span>
+            <strong data-pay="withdraw-balance">— USD</strong>
+          </div>
+
+          <form class="pay-withdraw-form" data-pay="withdraw-form" novalidate>
+            <label for="pay-withdraw-chain" data-i18n="withdrawal.network">Сеть получения</label>
+            <select id="pay-withdraw-chain" name="chain" data-pay="withdraw-chain" aria-describedby="pay-withdraw-network-hint" disabled>
+              <option value="" data-i18n="withdrawal.networkLoading">Проверяем сети…</option>
+            </select>
+            <p class="pay-withdraw-help" id="pay-withdraw-network-hint" data-pay="withdraw-network-note" data-i18n="withdrawal.networkHint">Сеть и токен будут показаны сервером. Выбирайте ту же сеть в кошельке.</p>
+
+            <label for="pay-withdraw-address" data-i18n="withdrawal.address">Адрес получения</label>
+            <input id="pay-withdraw-address" name="address" data-pay="withdraw-address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="96" aria-describedby="pay-withdraw-message" required disabled data-i18n-placeholder="withdrawal.addressPlaceholder" placeholder="Вставьте адрес кошелька">
+
+            <label for="pay-withdraw-amount" data-i18n="withdrawal.amount">Сумма заявки (USD)</label>
+            <div class="pay-withdraw-amount">
+              <input id="pay-withdraw-amount" name="amount" data-pay="withdraw-amount" type="text" inputmode="decimal" autocomplete="off" maxlength="20" aria-describedby="pay-withdraw-limits pay-withdraw-message" required disabled data-i18n-placeholder="withdrawal.amountPlaceholder" placeholder="0,00">
+              <span>USD</span>
+            </div>
+            <p class="pay-withdraw-help" id="pay-withdraw-limits" data-pay="withdraw-limits">Лимиты загрузятся вместе со статусом заявок.</p>
+
+            <button class="cta pay-withdraw-submit" data-pay="withdraw-submit" type="submit" disabled data-i18n="withdrawal.submit">Создать заявку</button>
+            <p class="pay-withdraw-message" id="pay-withdraw-message" data-pay="withdraw-message" role="status" aria-live="polite"></p>
+          </form>
+
+          <div class="pay-withdraw-requests">
+            <h4 data-i18n="withdrawal.requests">Мои заявки</h4>
+            <div class="pay-withdraw-list" data-pay="withdrawal-history" role="list" aria-live="polite">
+              <p class="pay-muted" data-i18n="withdrawal.historyLoading">Загружаем заявки…</p>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -105,9 +163,9 @@
     <section class="pay-section pay-rules" aria-labelledby="pay-rules-title">
       <h3 id="pay-rules-title" data-i18n="rules.title">Честно о деньгах</h3>
       <ul>
-        <li><b>Это не инвестиция.</b> USDT на балансе — предоплата за косметику, а не вклад и не обещание дохода.</li>
+        <li><b>Это не инвестиция.</b> USD-баланс — предоплата за косметику, а не вклад и не обещание дохода.</li>
         <li><b>ASTRA — не деньги.</b> Это внутриигровая валюта: купить её нельзя, вывести тоже.</li>
-        <li><b>Покупки идут только за счёт баланса.</b> Деньги появляются на балансе из подтверждённых переводов USDT на личный адрес игрока.</li>
+        <li><b>Покупки идут только за счёт баланса.</b> Баланс пополняется подтверждёнными переводами USDC на личный адрес игрока.</li>
         <li><b>Возврата в сеть пока нет.</b> Автоматические выплаты выключены: они включаются после отдельного решения и юридической проверки.</li>
         <li><b>Повтор не спишет дважды.</b> Каждая покупка несёт ключ идемпотентности: двойной клик и обрыв связи не создают вторую покупку.</li>
       </ul>

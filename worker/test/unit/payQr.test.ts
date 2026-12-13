@@ -7,7 +7,9 @@
 // проверяем контрольные символы синдромами — это другая арифметическая задача,
 // чем то деление, которым ECC считается при кодировании.
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { makeD1 } from '../helpers/d1';
+import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import { QR_MAX_BYTES, qrCapacity, qrMatrix, qrPng } from '../../src/pay/qr';
 import { payQr } from '../../src/routes/pay';
 import { hexToBase58 } from '../../src/pay/tron/address';
@@ -307,30 +309,30 @@ describe('PNG-растр для витрины', () => {
 });
 
 describe('маршрут /pay/qr', () => {
-  const db = {
-    prepare() {
-      return {
-        bind() { return this; },
-        async first() { return { address: EVM_ADDR, derivation_index: 3, hex: '22'.repeat(20), created_at: 1 }; },
-        async all() { return { results: [] }; },
-        async run() { return { meta: { changes: 1 } }; },
-      };
-    },
-  };
-  const env = {
+  let db: D1Database;
+  beforeAll(async () => {
+    resetPaySchemaForTests();
+    db = makeD1().db;
+    expect(await ensurePaySchema(db)).toBe(true);
+    await db.prepare(
+      `INSERT INTO pay_addresses (id, user_id, chain, address, hex, derivation_index, created_at)
+       VALUES ('qr-address', 'u1', 'bsc', ?, ?, 3, 1)`,
+    ).bind(EVM_ADDR, EVM_ADDR.slice(2).toLowerCase()).run();
+  });
+  const env = () => ({
     DB: db,
     PAYMENTS_ENABLED: 'on',
     DEPOSITS_ENABLED: 'on',
     PURCHASES_ENABLED: 'on',
     PAY_CHAIN: 'bsc',
     PAY_NETWORK: 'mainnet',
-    PAY_EVM_CONTRACT: '0x55d398326f99059ff775485246999027b3197955',
+    PAY_EVM_CHAINS: 'bnb',
     SIGNER: { fetch: async () => new Response('{}', { status: 500 }) },
-  } as never;
+  } as never);
   const auth = { userId: 'u1', worldId: 'w1' };
 
   it('отдаёт PNG с заголовками, которые не дают картинке стать документом', async () => {
-    const res = await payQr(env, auth as never, new Request('https://api.test/pay/qr'));
+    const res = await payQr(env(), auth as never, new Request('https://api.test/pay/qr'));
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('image/png');
     expect(res.headers.get('Cache-Control')).toBe('private, no-store');
@@ -344,14 +346,14 @@ describe('маршрут /pay/qr', () => {
   });
 
   it('параметр scale режется, а не уходит в неограниченный рендер', async () => {
-    const res = await payQr(env, auth as never, new Request('https://api.test/pay/qr?scale=99999'));
+    const res = await payQr(env(), auth as never, new Request('https://api.test/pay/qr?scale=99999'));
     const bytes = new Uint8Array(await res.arrayBuffer());
     // Адрес в чексумме — 42 символа → версия 3 (29 модулей), потолок масштаба 16.
     expect(new DataView(bytes.buffer).getUint32(16)).toBe((29 + 8) * 16);
   });
 
   it('выключенный приём денег = тот же отказ, что и у выдачи адреса', async () => {
-    const off = { ...env, DEPOSITS_ENABLED: 'off' } as never;
+    const off = { ...env(), DEPOSITS_ENABLED: 'off' } as never;
     await expect(payQr(off, auth as never, new Request('https://api.test/pay/qr')))
       .rejects.toMatchObject({ status: 503, code: 'deposits_disabled' });
   });
@@ -363,7 +365,7 @@ describe('маршрут /pay/qr', () => {
         bind: () => ({ first: async () => ({ address: TRON_ADDR, derivation_index: 1, hex: '41', created_at: 1 }) }),
       }),
     };
-    const mixed = { ...env, DB: tronDb } as never;
+    const mixed = { ...env(), DB: tronDb } as never;
     await expect(payQr(mixed, auth as never, new Request('https://api.test/pay/qr')))
       .rejects.toMatchObject({ status: 409, code: 'address_chain_mismatch' });
   });

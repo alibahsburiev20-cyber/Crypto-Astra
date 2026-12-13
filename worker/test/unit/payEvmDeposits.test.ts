@@ -8,7 +8,9 @@ import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
 import { payBalanceMicro } from '../../src/pay/ledger';
 import { addressToTopic, TRANSFER_TOPIC0 } from '../../src/pay/evm/rpc';
-import { applyEvmDeposits, bscActiveAddresses, readCursor, scanEvmBlocks } from '../../src/pay/evm/deposits';
+import {
+  applyEvmDeposits, bscActiveAddresses, MAX_WINDOWS_PER_PASS, readCursor, scanEvmBlocks,
+} from '../../src/pay/evm/deposits';
 
 const USDT = '0x55d398326f99059ff775485246999027b3197955';
 const PLAYER = '0x' + '11'.repeat(20);
@@ -219,10 +221,99 @@ describe('сканер BSC', () => {
   it('окно режется по BLOCKS_PER_PASS, а не «от начала мира»', async () => {
     const db = await freshDb();
     const { rpc, seen } = fakeChain({ head: 100_000 });
-    await scanEvmBlocks(db, {
+    const report = await scanEvmBlocks(db, {
       rpc, contract: USDT, chain: 'bsc', confirmations: 15, addresses: [PLAYER], blocksPerPass: 500,
     }, T0);
-    expect(seen).toEqual([{ from: 1, to: 500 }]);
-    expect(await readCursor(db, 'bsc', USDT)).toBe(500);
+    // Отставание в 100 000 блоков за один проход не ликвидируется — иначе cron
+    // ушёл бы в бесконечный цикл по публичной ноде. Но и одно окно в 500 блоков
+    // теперь не потолок: сканер берёт несколько окон подряд.
+    expect(seen[0]).toEqual({ from: 1, to: 500 });
+    expect(seen.length).toBeGreaterThan(1);
+    expect(seen.length).toBeLessThanOrEqual(MAX_WINDOWS_PER_PASS);
+    expect(report.windows).toBe(seen.length);
+    expect(await readCursor(db, 'bsc', USDT)).toBe(500 * seen.length);
+  });
+
+  it('догнали голову — второго окна нет', async () => {
+    const db = await freshDb();
+    const { rpc, seen } = fakeChain({ head: 600 });
+    const report = await scanEvmBlocks(db, {
+      rpc, contract: USDT, chain: 'bsc', confirmations: 15, addresses: [PLAYER], blocksPerPass: 1000,
+    }, T0);
+    expect(seen).toEqual([{ from: 1, to: 585 }]);
+    expect(report.windows).toBe(1);
+    expect(report.error).toBeNull();
+  });
+
+  it('плотное окно дробится: курсор двигается, а не встаёт намертво', async () => {
+    const db = await freshDb();
+    // Нода, которая задыхается на окне шире 400 блоков (`too_many_logs`).
+    const seen: { from: number; to: number }[] = [];
+    const rpc = {
+      blockNumber: async () => 5000,
+      logs: async (filter: { fromBlock: number; toBlock: number }) => {
+        seen.push({ from: filter.fromBlock, to: filter.toBlock });
+        if (filter.toBlock - filter.fromBlock > 400) throw new Error('too_many_logs');
+        return [] as never;
+      },
+    };
+    const report = await scanEvmBlocks(db, {
+      rpc, contract: USDT, chain: 'bsc', confirmations: 0, addresses: [PLAYER], blocksPerPass: 1000,
+    }, T0);
+    // Пройден ровно тот кусок, который нода отдала: курсор двинулся, а не встал.
+    const scannedTo = await readCursor(db, 'bsc', USDT);
+    // Окно 1..1000 нода не тянет, и раньше это значило «встали». Теперь дробим:
+    // курсор ушёл вперёд, а вся дальность (5 000 блоков) не объявлена просмотренной.
+    expect(scannedTo).toBeGreaterThanOrEqual(1000);
+    expect(scannedTo).toBeLessThan(5000);
+    expect(report.narrowed).toBeGreaterThan(0);
+    // Дробиться позволили себе ровно `MAX_WINDOWS_PER_PASS` окон: проход закрыл
+    // 1 000 блоков и не считает себя «догнавшим голову».
+    expect(report.windows).toBe(MAX_WINDOWS_PER_PASS);
+    expect(report.error).toBeNull();
+    expect(seen.length).toBeGreaterThan(4);
+  });
+
+  it('после прохода адреса помечаются просмотренными — выборка ротируется', async () => {
+    const db = await freshDb();
+    const { rpc } = fakeChain({ head: 300 });
+    await scanEvmBlocks(db, {
+      rpc, contract: USDT, chain: 'bsc', confirmations: 15, addresses: [PLAYER], blocksPerPass: 1000,
+    }, T0);
+    const row = await db.prepare('SELECT last_scanned_ts FROM pay_addresses WHERE address = ?')
+      .bind(PLAYER).first<number>('last_scanned_ts');
+    // Без этой отметки `bscActiveAddresses` вечно отдаёт «500 самых старых», и
+    // пополнение на 501-м адресе не нашёл бы никогда.
+    expect(Number(row)).toBe(T0);
+  });
+
+  it('свежий адрес сканируется раньше старых, несмотря на курсор', async () => {
+    const db = await freshDb();
+    const FRESH = '0x' + '22'.repeat(20);
+    // `FRESH` выдали час назад и уже успели глянуть; `PLAYER` старый и смотрели
+    // пять минут назад. По одной ротации свежий ушёл бы в конец очереди и ждал
+    // сутки, хотя платят обычно сразу после выдачи адреса.
+    await db.prepare(
+      `INSERT INTO pay_addresses (id, user_id, chain, address, hex, derivation_index, created_at, last_scanned_ts)
+       VALUES ('ad_fresh', 'u2', 'bsc', ?, ?, 2, ?, ?)`,
+    ).bind(FRESH, FRESH.slice(2), T0 - 60 * 60_000, T0).run();
+    // `PLAYER` — старый адрес, его смотрели пять минут назад.
+    await db.prepare('UPDATE pay_addresses SET created_at = ?, last_scanned_ts = ? WHERE id = ?')
+      .bind(T0 - 30 * 86_400_000, T0 - 5 * 60_000, 'ad_1').run();
+    const hot = await bscActiveAddresses(db, 2, 'bsc', T0);
+    expect(hot).toEqual([FRESH.toLowerCase(), PLAYER.toLowerCase()]);
+    // Горячее окно выключено — остаётся чистая ротация по `last_scanned_ts`.
+    const cold = await bscActiveAddresses(db, 2, 'bsc', T0, 0);
+    expect(cold).toEqual([PLAYER.toLowerCase(), FRESH.toLowerCase()]);
+  });
+
+  it('ошибка ноды курсор не двигает', async () => {
+    const db = await freshDb();
+    const { rpc } = fakeChain({ head: 5000, failLogs: true });
+    const report = await scanEvmBlocks(db, {
+      rpc, contract: USDT, chain: 'bsc', confirmations: 15, addresses: [PLAYER], blocksPerPass: 1000,
+    }, T0);
+    expect(report.error).toMatch(/logs:/);
+    expect(await readCursor(db, 'bsc', USDT)).toBe(0);
   });
 });

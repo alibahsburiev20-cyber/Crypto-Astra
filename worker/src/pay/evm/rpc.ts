@@ -346,12 +346,27 @@ export function createEvmRpc(opts: EvmRpcOptions) {
       const row = await request<unknown>('eth_getTransactionReceipt', [value]);
       if (row === null) return null;
       const rec = asRecord(row);
+      const reportedHash = String(rec.transactionHash ?? '').trim().toLowerCase();
+      let receiptTxid: string;
+      try {
+        receiptTxid = hashField(reportedHash);
+      } catch {
+        throw new EvmRpcError('bad_receipt_txid');
+      }
+      if (receiptTxid !== value.slice(2)) throw new EvmRpcError('receipt_txid_mismatch');
+      // A missing or malformed status must not be coerced to `false`: callers
+      // treat false as a proven on-chain revert and may refund a reserved payout.
+      const status = String(rec.status ?? '').trim().toLowerCase();
+      if (!/^0x[0-9a-f]{1,32}$/.test(status)) throw new EvmRpcError('bad_receipt_status');
+      const statusValue = BigInt(status);
+      if (statusValue !== 0n && statusValue !== 1n) throw new EvmRpcError('bad_receipt_status');
+      if (rec.blockNumber === undefined || rec.blockNumber === null) throw new EvmRpcError('bad_receipt_block');
       const logsRaw = Array.isArray(rec.logs) ? rec.logs : [];
       return {
         transactionHash: value.slice(2),
-        blockNumber: rec.blockNumber === undefined ? null : hexToNumber(rec.blockNumber),
-        // `0x1` успех, `0x0` реверт; отсутствия поля быть не должно — это не «успех».
-        status: String(rec.status ?? '') === '0x1',
+        blockNumber: hexToNumber(rec.blockNumber),
+        // Only explicit status 0 is a revert; missing/unknown values fail closed.
+        status: statusValue === 1n,
         gasUsed: hexToNumber(rec.gasUsed ?? '0x0'),
         logs: logsRaw.map(parseLog),
       };
@@ -389,10 +404,10 @@ export interface DecodeOptions {
 }
 
 /**
- * Лог `eth_getLogs` → перевод USDT.
+ * Лог `eth_getLogs` → перевод EVM-токена (новые пополнения принимаются в USDC).
  *
  * Разбор сознательно придирчивый: у нас на кону зачисление денег, а «похожий на
- * true» ответ ноды — это то, из-за чего потом ищут пропавший USDT по эксплореру.
+ * true» ответ ноды — это то, из-за чего потом ищут пропавший депозит по эксплореру.
  */
 export function transferFromLog(value: unknown, opts: DecodeOptions): EvmTransfer {
   const row = value && typeof value === 'object' && !Array.isArray(value)
@@ -413,8 +428,9 @@ export function transferFromLog(value: unknown, opts: DecodeOptions): EvmTransfe
   const to = topicToAddress(topics[2]);
   if (opts.recipients && !opts.recipients.includes(to)) throw new EvmRpcError('not_our_address');
 
-  // `data` — это 32-байтное слово BigUInt в hex. В `units` передаём число, а не
-  // строку hex: иначе `1000000` (TRON) и `0x...0f4240` (BSC) сошлись бы в одну шкалу.
+  // `data` — 32-байтное слово BigUInt в hex. Превращаем его в число до
+  // network-aware пересчёта: USDC — 18 знаков в BNB и 6 в Polygon; legacy TRON USDT
+  // разбирается отдельным TRON-путём.
   const raw = wordToBigInt(row.data);
   if (raw === 0n) throw new EvmRpcError('zero_amount');
 

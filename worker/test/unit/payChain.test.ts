@@ -4,7 +4,7 @@
 // деньги при переезде: разные decimals, чужой контракт, адрес не той формы и
 // обещание игроку там, где код ещё ничего не умеет.
 import { describe, expect, it } from 'vitest';
-import { payAddress, payStatus } from '../../src/routes/pay';
+import { payAddress, payStatus, payWithdrawals } from '../../src/routes/pay';
 import { handleAddress } from '../../../signer/src/index';
 import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
@@ -80,17 +80,17 @@ describe('BSC-контур', () => {
     expect(spec).toMatchObject({
       chain: 'bsc',
       decimals: 18,
-      contract: BSC_MAINNET.usdt.toLowerCase(),
+      contract: BSC_MAINNET.usdc.toLowerCase(),
       apiBase: BSC_MAINNET.rpc,
       confirmations: 15,
     });
-    expect(spec.label).toBe('BNB Smart Chain (BEP-20)');
+    expect(spec.label).toBe('BNB Chain · Binance-Peg USDC (BEP-20)');
   });
 
   it('адреса принимаются в любом регистре, а в базу ложатся в нижнем', () => {
     expect(spec.isAddress(EVM_ADDR)).toBe(true);
     // Настоящий чексум-адрес BSC-USD: именно его игрок видит в кошельке.
-    expect(spec.isAddress(BSC_MAINNET.usdt)).toBe(true);
+    expect(spec.isAddress(BSC_MAINNET.usdc)).toBe(true);
     // Смешанный регистр без правильного чексума — самая частая опечатка при
     // копировании, и она обязана отваливаться, а не «просто не совпало».
     expect(spec.isAddress('0x' + '2a'.repeat(19) + '2B')).toBe(false);
@@ -107,7 +107,7 @@ describe('BSC-контур', () => {
   it('тестнет без контракта — приём выключен, а не «угадали чужой токен»', () => {
     const testnet = chainSpec({ PAY_CHAIN: 'bsc' } as never, flagsFor({ PAY_CHAIN: 'bsc' }));
     expect(testnet.contract).toBe('');
-    expect(testnet.ready.reason).toBe('bsc_contract_missing');
+    expect(testnet.ready.reason).toBe('bsc_usdc_contract_missing');
   });
 
   it('рельс дописан: адреса, приём и выплаты включены вместе', () => {
@@ -120,23 +120,23 @@ describe('BSC-контур', () => {
   it('без контракта приём и выплаты стоят, даже если адреса выдавать можно', () => {
     const testnet = chainSpec({ PAY_CHAIN: 'bsc' } as never, flagsFor({ PAY_CHAIN: 'bsc' }));
     expect(testnet.ready).toMatchObject({ addresses: true, deposits: false, payouts: false });
-    expect(testnet.ready.reason).toBe('bsc_contract_missing');
+    expect(testnet.ready.reason).toBe('bsc_usdc_contract_missing');
   });
 
   it('адрес игроку не выдаётся, если контракт не задан: 503 вместо «0x… посмотрите позже»', async () => {
     const env = { PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_CHAIN: 'bsc', PAY_NETWORK: 'testnet' } as never;
     // База тут не нужна: маршрут обязан отказать до первого запроса к D1.
     await expect(payAddress(env, { userId: 'u1' } as never)).rejects.toMatchObject({
-      status: 503, code: 'usdt_contract_missing',
+      status: 503, code: 'bsc_usdc_contract_missing',
     });
   });
 
   it('статус честно показывает и сеть, и готовность рельса', async () => {
     const res = await payStatus({ PAY_CHAIN: 'bsc', PAY_NETWORK: 'mainnet' } as never);
     const body = await res.json() as Record<string, unknown>;
-    expect(body).toMatchObject({ chain: 'bsc', decimals: 18, networkLabel: 'BNB Smart Chain (BEP-20)' });
+    expect(body).toMatchObject({ chain: 'bsc', decimals: 18, networkLabel: 'BNB Chain · Binance-Peg USDC (BEP-20)' });
     expect(body.rail).toMatchObject({ addresses: true, deposits: true, payouts: true });
-    expect(body.contract).toBe(BSC_MAINNET.usdt.toLowerCase());
+    expect(body.contract).toBe(BSC_MAINNET.usdc.toLowerCase());
   });
 
   it('RPC можно перебить своим эндпоинтом: публичный узел не надежен', () => {
@@ -262,17 +262,70 @@ describe('выдача адреса после смены сети', () => {
     expect(Number(count)).toBe(2);
   });
 
-  it('TRON остаётся рабочей сетью, пока `PAY_CHAIN` не переключён', async () => {
-    // Тот же игрок, та же база, конфиг как в проде сегодня: второй адрес ему не
-    // выдаётся — маршрут отдаёт существующий. Переезд делает ровно одно: меняет
-    // сеть, и весь остальной код к нему готов.
+  it('старый TRON-адрес не выдаётся для новых пополнений, но остаётся в базе', async () => {
+    // Даже если старые конфиги не задают PAY_CHAIN и он по умолчанию остаётся
+    // tron, новые депозиты идут только на активную USDC EVM-рельсу. Сам адрес
+    // TRON не удаляем: фоновый legacy-монитор продолжает ловить поздние переводы.
     const db = await dbWithTronAddress();
     const res = await payAddress(
-      { DB: db, PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', SIGNER: signerStub(), SIGNER_TOKEN } as never,
+      {
+        DB: db, PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_NETWORK: 'mainnet',
+        PAY_EVM_CHAINS: 'bnb', SIGNER: signerStub(), SIGNER_TOKEN,
+      } as never,
       { userId: 'u1' } as never,
     );
-    const body = await res.json() as { address: string; chain: string; created: boolean };
-    expect(body).toMatchObject({ address: TRON_ADDR, chain: 'tron', created: false });
+    const body = await res.json() as { address: string; chain: string; asset: string; created: boolean };
+    expect(body).toMatchObject({ chain: 'bsc', asset: 'USDC', created: true });
+    expect(body.address).not.toBe(TRON_ADDR);
+    const legacy = await db.prepare('SELECT address FROM pay_addresses WHERE user_id = ? AND chain = ?')
+      .bind('u1', 'tron').first<{ address: string }>();
+    expect(legacy?.address).toBe(TRON_ADDR);
+  });
+
+  it('маршрут заявок возвращает лимиты по сетям, не включая выплаты', async () => {
+    resetPaySchemaForTests();
+    const { db } = makeD1();
+    await ensurePaySchema(db);
+    const res = await payWithdrawals({
+      DB: db,
+      PAYMENTS_ENABLED: 'on',
+      PAYOUTS_ENABLED: 'off',
+      PAY_CHAIN: 'bsc',
+      PAY_NETWORK: 'mainnet',
+      PAY_EVM_CHAINS: 'bnb,polygon',
+    } as never, { userId: 'u1' } as never);
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      asset: string;
+      withdrawalAsset: string;
+      balanceMicro: number;
+      payoutsEnabled: boolean;
+      stopped: boolean;
+      maxAmountMicro: number;
+      dailyLimitMicro: number;
+      withdrawalNetworks: Array<{
+        chain: string;
+        asset: string;
+        ready: boolean;
+        minAmountMicro: number;
+      }>;
+      items: unknown[];
+    };
+    expect(body).toMatchObject({
+      asset: 'USD',
+      withdrawalAsset: 'USDC',
+      balanceMicro: 0,
+      payoutsEnabled: false,
+      stopped: false,
+      maxAmountMicro: 5_000_000_000,
+      dailyLimitMicro: 20_000_000_000,
+      items: [],
+    });
+    expect(body.withdrawalNetworks).toEqual([
+      expect.objectContaining({ chain: 'bsc', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 }),
+      expect.objectContaining({ chain: 'polygon', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 }),
+    ]);
   });
 
   it('кривая метка в базе — отказ, а не «покажем что нашли»', async () => {

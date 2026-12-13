@@ -17,9 +17,10 @@ import { addressToHex } from '../../src/pay/tron/address';
 const SEED = '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f';
 const HOT_KEY = '0'.repeat(63) + '1';
 const TOKEN = 'signer-test-token-0123456789abcdef';
-const CONTRACT = '0x55d398326f99059ff775485246999027b3197955';
+const CONTRACT = '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d';
+const TEST_BNB_CONTRACT = `0x${'aa'.repeat(20)}`;
 const RECIPIENT = '0x' + 'bb'.repeat(20);
-const AMOUNT = 12_500_000; // 12.5 USDT
+const AMOUNT = 12_500_000; // 12.5 USDC
 
 function env(patch: Record<string, string> = {}): SignerEnv {
   return {
@@ -27,7 +28,7 @@ function env(patch: Record<string, string> = {}): SignerEnv {
     SIGNER_SEED: SEED,
     SIGNER_PRIVATE_KEY: HOT_KEY,
     SIGNER_MAX_TX_MICRO: '100000000',
-    SIGNER_EVM_CONTRACT: CONTRACT,
+    SIGNER_EVM_USDC_CONTRACT_BNB: TEST_BNB_CONTRACT,
     SIGNER_EVM_CHAIN_IDS: '56',
     ...patch,
   } as SignerEnv;
@@ -174,18 +175,34 @@ describe('подпись EVM-перевода', () => {
     expect((await sign({ tx: { to: '0x' + '11'.repeat(20) } })).body).toMatchObject({ error: 'contract_mismatch' });
   });
 
-  it('без `SIGNER_EVM_CONTRACT` подпись не выдаётся вообще', async () => {
-    const res = await handleSignEvm(post(txBody()), env({ SIGNER_EVM_CONTRACT: '' }));
-    expect(res.status).toBe(503);
-    expect(await res.json()).toMatchObject({ error: 'contract_misconfigured' });
+  it('mainnet использует закреплённый USDC, а не env override или старую USDT-переменную', async () => {
+    const ok = await sign({}, env({
+      SIGNER_EVM_USDC_CONTRACT_BNB: TEST_BNB_CONTRACT,
+      SIGNER_EVM_CONTRACT: '0x' + 'ff'.repeat(20),
+    }));
+    expect(ok.status).toBe(200);
+    expect((await sign({ tx: { to: TEST_BNB_CONTRACT } })).body).toMatchObject({ error: 'contract_mismatch' });
+  });
+
+  it('testnet требует свой BNB USDC-контракт и принимает его после явной настройки', async () => {
+    const testnetBody = txBody({ tx: { chainId: 97, to: TEST_BNB_CONTRACT } });
+    const missing = await handleSignEvm(post(testnetBody), env({
+      SIGNER_EVM_CHAIN_IDS: '56,97', SIGNER_EVM_USDC_CONTRACT_BNB: '',
+    }));
+    expect(missing.status).toBe(503);
+    expect(await missing.json()).toMatchObject({ error: 'contract_misconfigured' });
+
+    const configured = await handleSignEvm(post(testnetBody), env({ SIGNER_EVM_CHAIN_IDS: '56,97' }));
+    expect(configured.status).toBe(200);
   });
 
   it('chainId вне списка — отказ (подпись в чужую сеть = деньги в чужой сети)', async () => {
     expect((await sign({ tx: { chainId: 97 } })).body).toMatchObject({ error: 'chain_not_allowed' });
-    // Тот же chainId проходит, когда он явно разрешён.
-    const ok = await sign({ tx: { chainId: 97 } }, env({ SIGNER_EVM_CHAIN_IDS: '56,97' }));
+    // Тот же chainId проходит только с тестовым контрактом, когда сеть явно разрешена.
+    const testnetBody = txBody({ tx: { chainId: 97, to: TEST_BNB_CONTRACT } });
+    const ok = await handleSignEvm(post(testnetBody), env({ SIGNER_EVM_CHAIN_IDS: '56,97' }));
     expect(ok.status).toBe(200);
-    expect(ok.body.hash).toBe(signingHash(fieldsOf({ ...txBody().tx, chainId: 97 })).slice(2));
+    expect((await ok.json()).hash).toBe(signingHash(fieldsOf(testnetBody.tx)).slice(2));
   });
 
   it('`value > 0` — отказ: мы переводим токен, а не нативную монету', async () => {
@@ -237,7 +254,7 @@ describe('подпись EVM-перевода', () => {
   });
 
   it('сумма сверяется по `data`, а не по словам', async () => {
-    // Заявлено 12.500001 USDT, а в теле — 12.5: расхождение видно только если
+    // Заявлено 12.500001 USDC, а в теле — 12.5: расхождение видно только если
     // читать calldata, а не верить JSON.
     expect((await sign({ amountMicro: AMOUNT + 1, dataMicro: AMOUNT })).body).toMatchObject({ error: 'amount_mismatch' });
     // В теле — сумма, а в заявке ноль или дробь: проверяется и то, и другое.
@@ -246,7 +263,7 @@ describe('подпись EVM-перевода', () => {
   });
 
   it('лимит на одну транзакцию — в micro, общая шкала для обеих сетей', async () => {
-    const big = 150_000_000; // 150 USDT
+    const big = 150_000_000; // 150 USDC
     const body = txBody({ amountMicro: big });
     const res = await handleSignEvm(post(body), env());
     expect(res.status).toBe(400);
@@ -262,17 +279,18 @@ describe('подпись EVM-перевода', () => {
     expect(noToken.status).toBe(401);
     const wrongToken = await handleSignEvm(post(txBody(), 'nope-nope-nope-nope-nope-1'), env());
     expect(wrongToken.status).toBe(403);
-    const noKey = await handleSignEvm(post(txBody()), { SIGNER_TOKEN: TOKEN, SIGNER_EVM_CONTRACT: CONTRACT } as SignerEnv);
+    const noKey = await handleSignEvm(post(txBody()), { SIGNER_TOKEN: TOKEN, SIGNER_EVM_USDC_CONTRACT_BNB: CONTRACT } as SignerEnv);
     expect(noKey.status).toBe(503);
   });
 });
 
 describe('Polygon в контуре Signer', () => {
-  const POL = '0xc2132d05d31c914a87c6611c10748aeb04b58e8f';
-  const POL_ENV = { SIGNER_EVM_CHAIN_IDS: '56,137', SIGNER_EVM_CONTRACT_POL: POL };
+  const POL = '0x3c499c542cef5e3811e1192ce70d8cc03d5c3359';
+  const TEST_POL_CONTRACT = `0x${'cc'.repeat(20)}`;
+  const POL_ENV = { SIGNER_EVM_CHAIN_IDS: '56,137', SIGNER_EVM_USDC_CONTRACT_POL: TEST_POL_CONTRACT };
 
-  /** Тело перевода в Polygon: та же `transfer`, но 6-значная шкала USDT0. */
-  function polBody(over: { amountMicro?: number; dataMicro?: number; chainId?: number; to?: string } = {}) {
+  /** Тело перевода в Polygon: та же `transfer`, но 6-значная шкала USDC0. */
+  function polBody(over: { amountMicro?: number; dataMicro?: number; chainId?: number; to?: string; tx?: Partial<TxWire> } = {}) {
     const chainId = over.chainId ?? 137;
     const to = over.to ?? POL;
     const tx: TxWire = {
@@ -284,6 +302,10 @@ describe('Polygon в контуре Signer', () => {
       to,
       value: '0',
       data: transferCalldata(RECIPIENT, microToChainValue(over.dataMicro ?? over.amountMicro ?? AMOUNT, 'polygon')),
+      // `tx` — точечная правка поля (например цены газа). Хеш считается ПОСЛЕ неё,
+      // иначе проверка «подпись под тем же телом» отсекалась бы раньше, чем
+      // проверяется само поле, и тест мерил бы не то.
+      ...over.tx,
     };
     return { tx, signingHash: hashOrEmpty(tx), recipient: RECIPIENT, amountMicro: over.amountMicro ?? AMOUNT };
   }
@@ -299,18 +321,64 @@ describe('Polygon в контуре Signer', () => {
     expect(String(body.signature)).toMatch(/^(0x)?[0-9a-f]{130}$/);
   });
 
+  it('потолок газа — по сети: 60 gwei для Polygon нормальны, для BNB это отказ', async () => {
+    // Polygon mainnet стоит 30–100 gwei. Если потолок один на все сети и равен
+    // 20 gwei, каждая polygon-выплата падает здесь — и выглядит это как «Signer
+    // сломался», хотя сломано только предположение о цене газа.
+    const ok = await signPol({ tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(ok.status).toBe(200);
+    const tooBig = await signPol({ tx: { maxFeePerGas: '400000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(tooBig.body).toMatchObject({ error: 'gas_price_too_high' });
+    // BNB на той же сборке остаётся при своём лимите: 60 gwei там — отказ.
+    const bsc = await sign({ tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } });
+    expect(bsc.body).toMatchObject({ error: 'gas_price_too_high' });
+  });
+
+  it('`SIGNER_EVM_MAX_GAS_WEI_POL` меняет только Polygon, общий лимит — обе сети', async () => {
+    const raised = await signPol(
+      { tx: { maxFeePerGas: '500000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI_POL: '600000000000' },
+    );
+    expect(raised.status).toBe(200);
+    const lowered = await signPol(
+      { tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI_POL: '25000000000' },
+    );
+    expect(lowered.body).toMatchObject({ error: 'gas_price_too_high' });
+    // общий `SIGNER_EVM_MAX_GAS_WEI` обязана работать как раньше (легаси-имя):
+    // сети различаются только когда это сказано явно
+    const shared = await signPol(
+      { tx: { maxFeePerGas: '60000000000', maxPriorityFeePerGas: '30000000000' } },
+      { SIGNER_EVM_MAX_GAS_WEI: '50000000000' },
+    );
+    expect(shared.body).toMatchObject({ error: 'gas_price_too_high' });
+  });
+
   it('Polygon не подписывается, пока его сеть не названа явно', async () => {
     // Значение по умолчанию — `56`. «Мы добавили Polygon в конфигурацию Worker»
     // не имеет права само по себе разрешить подписи в новой цепи.
-    const res = await handleSignEvm(post(polBody()), env({ SIGNER_EVM_CONTRACT_POL: POL }));
+    const res = await handleSignEvm(post(polBody()), env({ SIGNER_EVM_USDC_CONTRACT_POL: POL }));
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ error: 'chain_not_allowed' });
   });
 
-  it('контракт Polygon без `SIGNER_EVM_CONTRACT_POL` — 503, а не «подставим BNB»', async () => {
-    const res = await handleSignEvm(post(polBody()), env({ SIGNER_EVM_CHAIN_IDS: '56,137' }));
-    expect(res.status).toBe(503);
-    expect(await res.json()).toMatchObject({ error: 'contract_misconfigured' });
+  it('Polygon mainnet USDC закреплён в Signer; testnet требует отдельный адрес токена', async () => {
+    const mainnet = await signPol();
+    expect(mainnet.status).toBe(200);
+    expect((await signPol({ tx: { to: TEST_POL_CONTRACT } })).body)
+      .toMatchObject({ error: 'contract_mismatch' });
+
+    const amoy = polBody({ chainId: 80002, to: TEST_POL_CONTRACT });
+    const missing = await handleSignEvm(post(amoy), env({
+      SIGNER_EVM_CHAIN_IDS: '56,80002', SIGNER_EVM_USDC_CONTRACT_POL: '',
+    }));
+    expect(missing.status).toBe(503);
+    expect(await missing.json()).toMatchObject({ error: 'contract_misconfigured' });
+
+    const configured = await handleSignEvm(post(amoy), env({
+      SIGNER_EVM_CHAIN_IDS: '56,80002', SIGNER_EVM_USDC_CONTRACT_POL: TEST_POL_CONTRACT,
+    }));
+    expect(configured.status).toBe(200);
   });
 
   it('пара «сеть + контракт» проверяется как пара', async () => {
@@ -323,7 +391,7 @@ describe('Polygon в контуре Signer', () => {
   });
 
   it('сумка сверяется по шкале СВОЕЙ сети', async () => {
-    // 12.5 USDT в 18-значной шкале, отправленные как polygon-перевод, — это в
+    // 12.5 USDC в 18-значной шкале, отправленные как polygon-перевод, — это в
     // миллион раз больше, чем просил игрок. Проверка обязана упасть, а не
     // «подписать близкое значение».
     const wrongScale = microToChainValue(AMOUNT, 'bsc');

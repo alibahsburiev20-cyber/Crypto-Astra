@@ -17,9 +17,25 @@
 -- Повторить индекс — значит выдать двум игрокам одну и ту же цепочку адресов
 -- в разных сетях и потерять границу «адрес -> игрок».
 --
--- Все запросы `IF NOT EXISTS`/`IF EXISTS`: журнал `d1_migrations` в проде
--- отстает от фактической схемы (см. шапку 0007), и прогон по базе, где колонка
--- уже есть (её добавил код `ensurePaySchema`), обязан быть no-op.
+-- Это first-run миграция только для legacy-таблицы без колонки `chain`:
+-- `0x…` тогда однозначно означал BSC. SQLite SQL-файл не умеет условно
+-- пропустить последующие DDL, поэтому повтор на любой chain-aware схеме должен
+-- fail-closed: по `0x…` нельзя восстановить уже записанную сеть. Сверить журнал
+-- `d1_migrations` и фактическую схему до любого повторного apply.
+CREATE TABLE IF NOT EXISTS pay_addresses_0008_guard (marker INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS trg_pay_addresses_0008_guard
+BEFORE INSERT ON pay_addresses_0008_guard
+WHEN EXISTS (
+  SELECT 1 FROM sqlite_master
+   WHERE type = 'table' AND name = 'pay_addresses'
+     AND instr(lower(COALESCE(sql, '')), 'chain') > 0
+)
+BEGIN
+  SELECT RAISE(ABORT, '0008 refused: pay_addresses already has chain schema; reconcile D1 migration history first');
+END;
+INSERT INTO pay_addresses_0008_guard (marker) VALUES (1);
+DROP TRIGGER IF EXISTS trg_pay_addresses_0008_guard;
+DROP TABLE IF EXISTS pay_addresses_0008_guard;
 
 PRAGMA foreign_keys = OFF;
 

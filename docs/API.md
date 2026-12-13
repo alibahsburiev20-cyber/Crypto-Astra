@@ -37,106 +37,106 @@ application/json; charset=utf-8`. Ответы не кэшируются (`Cache
 |---|---|---|
 | GET | `/pool.json` | публичный отчёт пула: итоги по валютам, последние операции, флаг выплат |
 | GET | `/pool/report` | алиас `/pool.json` |
-| GET | `/pay/status.json` | состояние Astra Pay: сеть, контракт USDT, флаги, версия схемы |
-| GET | `/pay/products.json` | каталог: косметика и услуги, цены строкой, `purchasesEnabled`; `503 payments_disabled`, если контур выключен |
+| GET | `/pay/status.json` | публичное состояние: выбранная новая USDC-сеть, готовность рельс, флаги и версия схемы |
+| GET | `/pay/products.json` | каталог с ценами, активом и сетями пополнения; `503 payments_disabled`, если общий контур выключен |
 
 Пул ведётся отдельно от Ledger: ASTRA — внутриигровая валюта, её нельзя купить
 или вывести. Правила и запись — `docs/POOL.md`.
 
-`/pay/status.json` — единственный публичный маршрут Astra Pay на этапе 1. Он
-отдаёт `{ ok, service: "astra-pay", version, network, chain, networkLabel, asset:
-"USDT", decimals, contract, confirmations, rail, flags, schema, tables, now }`,
-где `flags` — шесть переключателей (`payments`, `deposits`, `purchases`, `pool`,
-`payouts`, `sweep`), а `schema` — `"off"` (база не проверялась, деньги выключены),
-`"ready"` или `"error"`.
+`/pay/status.json` описывает новые EVM-пополнения: `{ ok, service: "astra-pay",
+version, network, chain, networkLabel, asset: "USDC", decimals, contract,
+confirmations, rail, networks[], railError, flags, wallets, schema, tables, now }`.
+`chain` — первая разрешённая сеть пополнения (обычно `bsc` или `polygon`), не
+legacy TRON; `decimals` — 18 у BNB Chain и 6 у Polygon. `rail` сообщает
+готовность `{ addresses, deposits, payouts, reason }`, а `networks[]` — готовность
+каждой EVM-сети (включая `ready` и ссылку на explorer). `railError` объясняет,
+почему список сетей пуст. Если testnet-контракт не задан, сеть видна неготовой
+и адрес по ней не выдаётся. `flags` содержит `payments`, `deposits`, `purchases`,
+`pool`, `payouts`, `sweep`; `wallets` отдельно показывает состояние Signer и
+конфигурации цепей; `schema` — `"off"`, `"ready"` или `"error"`.
 
-`chain` — активная цепь (`tron` | `bsc`), `decimals` — знаки USDT в ней (6 и 18
-соответственно), `networkLabel` — как сеть называть для игрока. `rail` —
-готовность рельса этой цепи в текущей сборке: `{ addresses, deposits, payouts,
-reason }`. Это не украшение: «сеть выбрана» и «код умеет» — разные вещи, и пока
-`rail.addresses` ложный, `/pay/address.json` отвечает `503` с тем же `reason`,
-а не выдаёт адрес, который никто не умеет смотреть.
-Ключей, адресов игроков и сумм в ответе нет. Пока все флаги `off`, денежных
-маршрутов не существует: запросы к ним вернут `404`, а публичные
-`/pay/status.json` и `/pay/products.json` — `503 payments_disabled`: выключенный
-магазин не должен выглядеть как пустой. Платёжная витрина (`/pay.html`) и админка
-отдаются с `X-Robots-Tag: noindex` (зеркало — в `client/_headers`); публичный
+Новые адреса выдаются только для EVM USDC. Даже если старое `PAY_CHAIN` ещё
+указывает `tron`, публичный статус и новые deposit-маршруты не рекламируют
+TRON/USDT. Отдельный cron-монитор продолжает проверять уже сохранённые TRON
+адреса на поздние переводы, пока включён `PAYMENTS_ENABLED`.
+Ключей, адресов игроков и сумм `/pay/status.json` не раскрывает. Платёжная
+витрина (`/pay.html`) и админка отдаются с `X-Robots-Tag: noindex`; публичный
 `/pool.html` открыт индексированию намеренно.
 
 ## Astra Pay (с авторизацией)
 
 | Метод | Путь | Ответ |
 |---|---|---|
-| GET | `/pay/account.json` | баланс USDT, история операций, купленная косметика |
-| GET | `/pay/address.json` | личный адрес пополнения USDT: `{ address, chain, networkLabel, contract, decimals, confirmations, explorer }` |
-| GET | `/pay/qr` | адрес игрока как QR-картинка (PNG), рисуется сервером; `{ error }` вместо картинки, если рельс не готов |
-| GET | `/pay/withdrawals` | свои заявки на вывод, лимиты и стоп-флаг |
-| POST | `/pay/withdraw` | заявка на вывод: `{ address, amountMicro }` + `Idempotency-Key` |
+| GET | `/pay/account.json` | USD-credit balance, своя история и купленная косметика |
+| GET | `/pay/address.json` | личный адрес нового пополнения USDC: `{ address, chain, networkLabel, asset, contract, decimals, confirmations, explorer }` |
+| GET | `/pay/qr` | выбранный EVM-адрес как серверный PNG; `{ error }` вместо картинки, если сеть/рельс не готов |
+| GET | `/pay/withdrawals` | свои заявки на вывод, баланс, лимиты и стоп-флаг |
+| POST | `/pay/withdraw` | заявка на вывод: `{ address, amountMicro, chain? }` + `Idempotency-Key` |
 | POST | `/pay/purchase` | покупка за баланс: `{ productId }` + заголовок `Idempotency-Key` |
 
-`/pay/account.json` отдаёт `{ ok, asset: "USDT", balanceMicro, balance,
-purchasesEnabled, history[], entitlements[] }`. История — только своя: `delta`,
-`reason`, `ref`, `amount` в USDT, и `txUrl` у записей о пополнении.
+`/pay/account.json` отдаёт `{ ok, asset: "USD", balanceMicro, balance,
+purchasesEnabled, history[], entitlements[] }`. Баланс — USD-credit micro, не
+raw-значение токена. У строки истории `asset` сообщает фактический актив:
+новый депозит — `USDC`, legacy/TRON — `USDT`, расходные операции — `USD`.
+Старые депозиты без metadata показываются как исторический `USDT`. `chain`,
+`network` и `txUrl` у депозита строятся по сохранённой записи, а не по текущей
+сети Worker.
+
+`/pay/address.json` для новых депозитов выдаёт только `bsc` или `polygon` и
+`asset: "USDC"`. Точный контракт, количество знаков и подтверждений приходят
+вместе с адресом; перевод другого токена или в другую сеть не зачисляется.
+Адрес закреплён за игроком и сетью. Ошибки конфигурации дают `503`, например
+`deposits_disabled`, `deposit_chain_not_scanned`, `deposit_asset_not_supported`,
+`bsc_usdc_contract_missing` / `polygon_usdc_contract_missing`,
+`signer_not_configured`, `signer_unavailable` или `pay_unavailable`;
+неизвестная/неразрешённая сеть не приводит к выдаче адреса другой сети.
 
 `explorer` в `/pay/address.json` — `{ name, addressUrl }`: ссылка на страницу
-адреса в обозревателе **активной** цепи (`Tronscan` / `BscScan`). Ссылку
-строит сервер, а не клиент: клиент не должен догадываться, как в этой сети
-выглядит URL транзакции, иначе при смене цепи он начнёт вести в другое место.
+адреса в обозревателе той EVM-сети, которую вернул сервер. Клиент не угадывает
+URL по текущей конфигурации.
 
 `GET /pay/qr` — тот же адрес, закодированный без чужих библиотек
-(`worker/src/pay/qr.ts`). QR нужен ровно один: отсканировать и перевести;
-адрес на экране остаётся главным, картинка его не заменяет. Формат — PNG
-(1 бит/пиксель; SVG в интерфейсе запрещён политикой ассетов), маска выбирается
-по минимальному штрафу, размер модуля — `?scale=` (1–16, по умолчанию 6).
-Клиент вставляет картинку как `data:`-ссылку: маршрут закрыт Bearer-токеном,
-который `<img>` отправить не умеет.
-Ответ живёт одну загрузку страницы (`Cache-Control: private, no-store`) и
-отказывается, если депозиты выключены, рельс не готов, адрес в базе принадлежит
-другой цепи или сам Address Rail выключен — тогда вместо картинки `503` с
-`reason`, тот же, что у `/pay/address.json`.
+(`worker/src/pay/qr.ts`). PNG закрыт Bearer-токеном и отдаётся `private, no-store`;
+он отказывает, если депозиты выключены, сеть не готова или адрес относится к
+другой цепи.
 
-`POST /pay/purchase` списывает цену **серверного** каталога: клиент присылает
-только `productId` и ключ идемпотентности, цену подменить нельзя. Ответы:
+`POST /pay/purchase` списывает цену серверного каталога; клиент передаёт только
+`productId` и ключ идемпотентности. Повтор с тем же ключом не спишет повторно.
 
-| Код | Когда |
-|---|---|
-| 201 | куплено и выдано |
-| 200 | повтор с тем же `Idempotency-Key` — деньги не списаны второй раз |
-| 400 | кривой ключ идемпотентности |
-| 402 | не хватает баланса |
-| 404 | товара нет или он выключен |
-| 503 | `PURCHASES_ENABLED` выключен — покупки в этой сборке нет |
-
-Деньги появляются на балансе только из подтверждённых переводов USDT на личный
-адрес игрока: монитор блокчейна пишет событие, `applyDeposits` превращает его в
-запись журнала. Вручную начислить деньги через API нельзя.
+Деньги на балансе появляются из подтверждённых переводов USDC на личный EVM-
+адрес. Legacy-монитор отдельно может зачислить поздний USDT-перевод на ранее
+выданный TRON-адрес. Фактический актив и сеть сохраняются в metadata; ledger-
+строка и её исторический хеш не переписываются. Вручную начислить деньги через
+публичный API нельзя.
 
 ## Astra Pay: выплаты и админка
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| GET | `/pay/address.json` | игрок | личный постоянный адрес для депозитов USDT |
-| GET | `/pay/withdrawals` | игрок | заявки, баланс, лимиты, флаг «выплаты включены» |
-| POST | `/pay/withdraw` | игрок | заявка на выплату: `{ address, amountMicro }` + `Idempotency-Key` |
-| GET | `/admin/pay` | админ | сверка, стоп-флаг, очередь заявок |
+| GET | `/pay/address.json` | игрок | постоянный адрес нового депозита USDC в выбранной EVM-сети |
+| GET | `/pay/withdrawals` | игрок | заявки, USD-credit balance, лимиты и флаг «выплаты включены» |
+| POST | `/pay/withdraw` | игрок | заявка на вывод: `{ address, amountMicro, chain? }` + `Idempotency-Key`; сумма в USD-credit micro |
+| GET | `/admin/pay` | админ | сверка, стоп-флаг, очередь; показывает активную сеть и состояние рельса |
 | POST | `/admin/pay/withdrawal` | админ | `{ id, action }`: `approve`, `reserve`, `broadcast`, `sent`, `confirm`, `fail` |
 | POST | `/admin/pay/stop` | админ | `{ stop: true/false, reason }` — стоп-флаг выплат |
-| POST | `/admin/pay/send` | админ | `{ id }` — собрать, подписать в Signer и отправить заявку в состоянии `reserved` |
-| GET | `/admin/pay/sweep/plan` | админ | план сбора: по каждому адресу USDT и нативная монета на комиссию (TRX в TRON, BNB в BSC), хватает ли на газ, и сколько газа занести, чтобы собрать остальное; ничего не двигает |
-| GET | `/admin/pay/prize` | админ | сколько в призовом фонде, сколько выдано, баланс кошелька (USDT/TRX) и последние призы |
-| POST | `/admin/pay/prize/award` | админ | начислить приз из фонда на баланс игрока; `dryRun` по умолчанию, сумма не больше остатка фонда |
-| POST | `/admin/pay/send` | админ | подпись и отправка зарезервированной выплаты; `409 hot_wallet_insufficient_usdt` / `hot_wallet_no_trx` (TRON) / `hot_wallet_no_bnb` (BSC) — платить нечем, заявка остаётся `reserved`; `502 chain_id_mismatch`, `gas_price_too_high`, `nonce_busy`, `hot_address_mismatch`, `signer_contract_mismatch` — конфигурация, деньги не двинулись |
-| (cron) | — | — | в BSC подтверждение выплаты по квитанции сети (`pay/evm/payouts.ts`) делает cron: `sent → confirmed`, реверт → `failed` с возвратом. Вручную подтверждения не требуются |
-| GET | `/admin/pay/solvency` | админ | обязательства (балансы игроков + призовой фонд) против активов в блокчейне: покрытие, дефицит. `plan.truncated: true` означает «адресов больше, чем мы прочитали» — в этом случае активы считаются неполными и «покрыто» не утверждается |
-
-Админка пока закрыта заголовком `X-Admin-Token` (срез 5.3 заменит его на
-Cloudflare Access, токен останется вторым замком).
+| GET | `/admin/pay/sweep/plan` | админ | `?chain=bsc\|polygon` — EVM-план сборки USDC и нативной монеты на газ (BNB/POL); legacy TRON-план — только для старых адресов и без wired-исполнителя |
+| GET | `/admin/pay/prize` | админ | призовой фонд и баланс кошелька; токен баланса зависит от сети (EVM USDC, legacy TRON USDT) |
+| POST | `/admin/pay/prize/award` | админ | начислить приз из фонда в USD-credit balance; `dryRun` по умолчанию |
+| GET | `/admin/pay/adjust` | владелец | `?player=` — USD-credit balance, обещанные заявки (`pending`), `canAdjustDown` и потолок операции |
+| POST | `/admin/pay/adjust` | владелец | начислить/списать USD-credit проводкой `adjust`: `{ player, amount: "-5", reason, idem, dryRun?, confirm? }`; запись только с `dryRun: false` и `confirm: "ADJUST"` |
+| POST | `/admin/pay/sweep/run` | владелец | сбор EVM USDC: `{ chain: "bsc"\|"polygon", address?, idem, dryRun?, confirm? }`; просмотр по умолчанию, исполнение только с `dryRun: false` + `confirm: "SWEEP"`, не больше 20 адресов за вызов. Намерения пишутся в `pay_sweeps`; legacy TRON сбор не подключён |
+| GET | `/admin/pay/sweeps` | админ | журнал EVM sweep-intents: адрес, сеть, сумма USDC, nonce, статус, txid и explorer-ссылка; `?chain=`, `?limit=` (до 100) |
+| POST | `/admin/pay/send` | владелец | подпись/отправка зарезервированной EVM-выплаты в USDC; исторические TRON-заявки идут отдельным legacy USDT-путём. Совместимый код `hot_wallet_insufficient_usdt` сохранён; `hot_wallet_no_bnb` означает нехватку BNB/POL на EVM gas, `hot_wallet_no_trx` — TRON gas |
+| POST | `/admin/pay/send/queue` | владелец | очередь EVM заявок: `dryRun` по умолчанию; отправка только с `dryRun: false` + `confirm: "PAY"`, не больше 5 заявок |
+| (cron) | — | — | подтверждает EVM-выплаты по chain-specific receipt; запуск новых выплат отдельно контролируется `PAY_AUTORUN` |
+| GET | `/admin/pay/solvency` | админ | USD-credit обязательства против on-chain активов; неполный план не помечается покрытым |
 
 Состояния заявки: `requested → approved → reserved → broadcasting → sent →
-confirmed`, в сторону — только `failed` или `manual`. Резерв списывает деньги с
-баланса, отказ возвращает их компенсирующей записью. Один `txid` не может
-закрыть две заявки. Если ночная сверка нашла расхождение, она сама поднимает
-стоп-флаг, и новые заявки получают `409 payouts_stopped`.
+confirmed`, в сторону — только `failed` или `manual`. Резерв списывает USD-credit
+с баланса, отказ возвращает его компенсирующей записью. Один `txid` не может
+закрыть две заявки. Если сверка нашла расхождение, она поднимает стоп-флаг.
+Выплаты и sweep в конфигурации репозитория выключены; эта таблица описывает API,
+а не разрешение отправлять деньги.
 
 ## С авторизацией
 
@@ -202,11 +202,7 @@ activeCount }`: `active` отсортирован по времени старт
 позывной занят (уникальность по `callsign_key`, без учёта регистра), `429` смена
 чаще раза в сутки.
 
-`GET /pay/address.json` → `{ ok, address, index, created, network, asset: "USDT",
-contract }`. Адрес выводится детерминированно из индекса аккаунта и не меняется
-между запросами. Ошибки: `503 deposits_disabled` (приём выключен флагом),
-`503 signer_not_configured` (не заданы секреты Signer), `503 pay_unavailable`
-(нет базы D1). Клиент показывает адрес в `pay.html` с кнопкой копирования.
+`GET /pay/address.json` → `{ ok, address, index, created, network, chain, networkLabel, asset: "USDC", contract, decimals, confirmations, explorer }`. Для пополнения адрес выдаётся только в BNB Chain или Polygon; старые TRON-адреса не переиспользуются для новых депозитов. Среди отказов: `deposits_disabled`, `deposit_chain_not_scanned`, `deposit_asset_not_supported`, `bsc_usdc_contract_missing` / `polygon_usdc_contract_missing` (не задан testnet-токен), `signer_not_configured`, `signer_unavailable` и `pay_unavailable`. Контракт mainnet закреплён в коде; testnet контракт обязателен отдельно для каждой сети. Клиент показывает сеть и контракт рядом с адресом.
 
 ## Админка пула (этап 5)
 
@@ -407,12 +403,16 @@ curl -s -X POST https://<worker>/claim \
 
 | Значение | Что значит |
 | --- | --- |
-| `off` | деньги выключены |
-| `signer_required` | маршруты открыты, но адрес игроку выдать нечем: не настроен Signer |
-| `ready` | можно выдавать адрес, принимать USDT и покупать |
+| `off` | общий платёжный контур выключен |
+| `signer_required` | Signer binding или `SIGNER_TOKEN` не настроен; адрес не выдаётся |
+| `ready` | Signer binding и токен доступны; фактическую готовность каждой сети отдельно показывают `rail` и `networks[]` |
+| `chain_misconfigured` | `PAY_CHAIN` или `PAY_EVM_CHAINS` содержит неизвестную/несовместимую сеть |
 
-Витрина при `signer_required` показывает «Нужен кошелёк» вместо «Купить»:
-без адреса игрок физически не может отправить USDT.
+`ready` не означает, что любой тестнет-контракт задан или что сеть уже включена
+для сканирования: `/pay/address.json` повторно проверяет контракт и конкретную
+сеть перед выдачей адреса. Витрина при `signer_required` показывает «Нужен
+кошелёк» вместо «Купить». Новые депозиты принимаются в USDC на BNB Chain или
+Polygon; legacy TRON USDT остаётся отдельным монитором старых адресов.
 
 ## Мини-игра (этап 13)
 
@@ -534,6 +534,16 @@ Miner, Explorer, Cruiser, Flagship). Восьмая клетка при шест
 | POST | `/admin/accounts/invite` | `{ label, email?, days?, grantLimit?, note? }` | 201: `id`, `key`, `link`, `expiresAt` — только владельцу |
 | POST | `/admin/accounts/revoke` | `{ id }` | `revoked` — только владельцу |
 | GET | `/admin/audit` | `?limit=1…100` (по умолчанию 25) | `entries[]` — только владельцу |
+
+Корректировка USD-credit — единственный способ «списать деньги» игроку без редактирования истории:
+`pay_ledger` закрыт триггерами от `UPDATE`/`DELETE`; ввод суммы разбирается в USD-credit micro, поэтому списание обязано быть новой записью с
+обратным знаком, своей причиной и своим `idem_key` (`admadj:<ключ>`). Границы:
+`balance_below_zero` (409) — баланс не уходит в минус;
+`below_pending_withdrawals` (409) — нельзя съесть деньги, обещанные заявкой в
+`requested`/`approved`; `amount_too_big` (422) — больше 5 000 USD-credit за раз;
+`confirm_required` (400) — нет слова `ADJUST`; `idem_conflict` (409) — под тем же
+ключом уже лежит другая сумма. Повтор с тем же ключом и той же суммой — `200` с
+`duplicated: true`, а не второе списание.
 
 `grantLimit` — потолок одной выдачи/списания ASTRA для этого доступа (1…20000,
 по умолчанию 5000): сумма больше него отвечает `grant_limit` (409), по модулю —

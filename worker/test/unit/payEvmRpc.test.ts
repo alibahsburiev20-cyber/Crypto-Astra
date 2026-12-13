@@ -11,12 +11,12 @@ import {
 } from '../../src/pay/evm/rpc';
 import { BSC_MAINNET } from '../../src/pay/evm/config';
 
-const USDT = BSC_MAINNET.usdt;
+const USDC = BSC_MAINNET.usdc;
 
 /** Одна строка `eth_getLogs` ровно так, как её отдаёт geth-совместимая нода. */
 function log(over: Record<string, unknown> = {}) {
   return {
-    address: USDT,
+    address: USDC,
     topics: [
       TRANSFER_TOPIC0,
       addressToTopic('0x1111111111111111111111111111111111111111'),
@@ -132,7 +132,7 @@ describe('eth_getLogs', () => {
       return ok([{ ...log(), blockNumber: filter.fromBlock }]);
     });
     const rows = await client.logs({
-      fromBlock: 0, toBlock: span, address: USDT, topics: [TRANSFER_TOPIC0],
+      fromBlock: 0, toBlock: span, address: USDC, topics: [TRANSFER_TOPIC0],
     });
     expect(calls).toHaveLength(3);
     expect(rows).toHaveLength(3);
@@ -141,14 +141,14 @@ describe('eth_getLogs', () => {
 
   it('обратный диапазон — пусто, без запроса к ноде', async () => {
     const { calls, rpc: client } = rpc(() => ok([]));
-    expect(await client.logs({ fromBlock: 10, toBlock: 5, address: USDT, topics: [] })).toEqual([]);
+    expect(await client.logs({ fromBlock: 10, toBlock: 5, address: USDC, topics: [] })).toEqual([]);
     expect(calls).toHaveLength(0);
   });
 
   it('массив в теме = OR по получателям: один запрос на пачку адресов', async () => {
     const { calls, rpc: client } = rpc(() => ok([]));
     await client.logs({
-      fromBlock: 1, toBlock: 2, address: USDT,
+      fromBlock: 1, toBlock: 2, address: USDC,
       topics: [TRANSFER_TOPIC0, null, ['0x0000000000000000000000000000000000000001']],
     });
     expect(calls[0].body.params[0].topics[2]).toHaveLength(1);
@@ -156,13 +156,13 @@ describe('eth_getLogs', () => {
 
   it('лог без txid или с мусорным адресом — ошибка, а не пропущенная строка', async () => {
     const { rpc: client } = rpc(() => ok([{ ...log(), transactionHash: '0x00' }]));
-    await expect(client.logs({ fromBlock: 1, toBlock: 1, address: USDT, topics: [] }))
+    await expect(client.logs({ fromBlock: 1, toBlock: 1, address: USDC, topics: [] }))
       .rejects.toThrow(/bad_log_txid/);
   });
 
   it('ответ не-массивом — bad_logs_shape', async () => {
     const { rpc: client } = rpc(() => ok({ nope: true }));
-    await expect(client.logs({ fromBlock: 1, toBlock: 1, address: USDT, topics: [] }))
+    await expect(client.logs({ fromBlock: 1, toBlock: 1, address: USDC, topics: [] }))
       .rejects.toThrow(/bad_logs_shape/);
   });
 });
@@ -220,38 +220,55 @@ describe('исходящие вызовы', () => {
     expect(await client.sendRawTransaction('0x02')).toBe('ab'.repeat(32));
   });
 
-  it('квитанции нет = null, реверт = status:false', async () => {
+  it('квитанции нет = null, только явный status 0 = revert', async () => {
     const pending = rpc(() => ok(null));
     expect(await pending.rpc.transactionReceipt('ab'.repeat(32))).toBeNull();
 
-    const reverted = rpc(() => ok({ status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1' }));
+    const reverted = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
     const rec = await reverted.rpc.transactionReceipt('ab'.repeat(32));
     expect(rec?.status).toBe(false);
     expect(rec?.gasUsed).toBe(21000);
     expect(rec?.transactionHash).toBe('ab'.repeat(32));
+
+    const missingStatus = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(missingStatus.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_status/);
+    const unknownStatus = rpc(() => ok({
+      transactionHash: `0x${'ab'.repeat(32)}`, status: '0x2', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(unknownStatus.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_status/);
+    const wrongTxid = rpc(() => ok({
+      transactionHash: `0x${'cd'.repeat(32)}`, status: '0x0', gasUsed: '0x5208', logs: [], blockNumber: '0x1',
+    }));
+    await expect(wrongTxid.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/receipt_txid_mismatch/);
+    const missingBlock = rpc(() => ok({ transactionHash: `0x${'ab'.repeat(32)}`, status: '0x0' }));
+    await expect(missingBlock.rpc.transactionReceipt('ab'.repeat(32))).rejects.toThrow(/bad_receipt_block/);
 
     const badHash = rpc(() => ok(null));
     await expect(badHash.rpc.transactionReceipt('нет-такого')).rejects.toThrow(/bad_tx_hash/);
   });
 });
 
-describe('перевод USDT из лога', () => {
-  const opts = { contract: USDT, chain: 'bsc' as const };
+describe('перевод USDC из лога', () => {
+  const opts = { contract: USDC, chain: 'bsc' as const };
 
-  it('1 USDT на BSC = 1 000 000 micro — тот самый пересчёт 18 → 6', () => {
+  it('1 USDC на BSC = 1 000 000 micro — тот самый пересчёт 18 → 6', () => {
     const t = transferFromLog(log(), opts);
     expect(t.amountMicro).toBe(1_000_000);
     expect(t.exact).toBe(true);
     expect(t.dustRaw).toBe(0n);
     expect(t.to).toBe('0x2222222222222222222222222222222222222222');
-    expect(t.contract).toBe(USDT.toLowerCase());
+    expect(t.contract).toBe(USDC.toLowerCase());
     expect(t.blockTime).toBeNull();
     expect(t.blockHeight).toBe(12345);
     expect(t.eventIndex).toBe(0);
     expect(t.txid).toBe('ab'.repeat(32));
   });
 
-  it('15 USDT — ровно 15 000 000 micro, как в каталоге', () => {
+  it('15 USDC — ровно 15 000 000 micro, как в каталоге', () => {
     const t = transferFromLog(log({ data: `0x${(15n * 10n ** 18n).toString(16).padStart(64, '0')}` }), opts);
     expect(t.amountMicro).toBe(15_000_000);
   });
@@ -293,11 +310,11 @@ describe('перевод USDT из лога', () => {
       .toThrow(/dust_only/);
   });
 
-  it('TRON-число на BSC-шкале не принимается за 1 USDT', () => {
-    // 6-значное `1000000` на 18-значной сети = одна миллионная доля USDT.
+  it('TRON-число на BSC-шкале не принимается за 1 USDC', () => {
+    // 6-значное `1000000` на 18-значной сети = одна миллионная доля USDC.
     const tronShape = `0x${(1_000_000n).toString(16).padStart(64, '0')}`;
     expect(() => transferFromLog(log({ data: tronShape }), opts)).toThrow(/dust_only/);
-    // А на TRON-шкале то же число — это и есть 1 USDT: шкалы не путаем.
+    // А на TRON-шкале то же число — это и есть 1 USDC: шкалы не путаем.
     expect(transferFromLog(log({ data: tronShape }), { ...opts, chain: 'tron' }).amountMicro).toBe(1_000_000);
   });
 });

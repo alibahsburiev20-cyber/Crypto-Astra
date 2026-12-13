@@ -1,4 +1,5 @@
-// Монитор блокчейна: смотрим входящие USDT на наши адреса.
+// Legacy-монитор TRON: продолжаем искать USDT на уже выданных адресах.
+// Новые пользовательские депозиты принимаются отдельным EVM/USDC-монитором.
 //
 // Правила, без которых деньги теряются:
 //   1. Только подтверждённые транзакции (`only_confirmed=true`). Неподтверждённый
@@ -60,7 +61,7 @@ export async function scanAddress(
   address: string,
   now: number,
 ): Promise<ScanResult> {
-  const row = await db.prepare('SELECT last_scanned_ts FROM pay_addresses WHERE address = ? AND active = 1')
+  const row = await db.prepare("SELECT last_scanned_ts FROM pay_addresses WHERE address = ? AND chain = 'tron'")
     .bind(address).first<number>('last_scanned_ts');
   const cursor = Number(row ?? 0);
 
@@ -104,9 +105,9 @@ export async function scanAddress(
 
     const res = await db.prepare(
       `INSERT INTO pay_chain_events
-        (txid, event_index, block_height, block_time, from_addr, to_addr, contract, amount_micro, status, raw, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, ?)
-       ON CONFLICT (txid, event_index) DO NOTHING`,
+        (chain, txid, event_index, block_height, block_time, from_addr, to_addr, contract, amount_micro, status, raw, created_at)
+       VALUES ('tron', ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, ?)
+       ON CONFLICT (chain, txid, event_index) DO NOTHING`,
     ).bind(
       transfer.txid, transfer.eventIndex, transfer.blockHeight ?? 0, transfer.blockTime,
       transfer.from, transfer.to, transfer.contract, transfer.amountMicro, transfer.raw, now,
@@ -118,11 +119,18 @@ export async function scanAddress(
   }
 
   if (rows.length) {
-    await db.prepare('UPDATE pay_addresses SET last_scanned_ts = ? WHERE address = ? AND last_scanned_ts < ?')
+    await db.prepare("UPDATE pay_addresses SET last_scanned_ts = ? WHERE address = ? AND chain = 'tron' AND last_scanned_ts < ?")
       .bind(nextCursor, address, nextCursor).run();
   }
+  // This rotation cursor is separate from the event-time cursor above. It must
+  // advance even when no transfer exists, or a small cron batch starves all later
+  // legacy addresses forever.
+  await db.prepare(`INSERT INTO pay_tron_address_scans (address, last_scanned_at)
+    VALUES (?, ?)
+    ON CONFLICT (address) DO UPDATE SET last_scanned_at = excluded.last_scanned_at`)
+    .bind(address, now).run();
 
-  return { address, cursor, nextCursor, fetched: rows.length, stored, duplicates, rejected, error: null };
+  return { address, cursor, nextCursor, fetched: rows.length, stored, duplicates, rejected, error: null }; 
 }
 
 export interface ScanAllResult {
@@ -133,7 +141,7 @@ export interface ScanAllResult {
   errors: { address: string; error: string }[];
 }
 
-/** Обойти активные адреса. Лимит — чтобы cron укладывался в бюджет CPU. */
+/** Обойти все выданные TRON-адреса, включая архивные: поздний депозит всё ещё принадлежит владельцу. */
 export async function scanAll(
   db: D1Database,
   deps: MonitorDeps,
@@ -141,7 +149,11 @@ export async function scanAll(
   maxAddresses = 50,
 ): Promise<ScanAllResult> {
   const { results } = await db.prepare(
-    "SELECT address FROM pay_addresses WHERE active = 1 AND chain = 'tron' ORDER BY last_scanned_ts, created_at LIMIT ?",
+    `SELECT a.address FROM pay_addresses a
+       LEFT JOIN pay_tron_address_scans s ON s.address = a.address
+      WHERE a.chain = 'tron'
+      ORDER BY COALESCE(s.last_scanned_at, 0), a.last_scanned_ts, a.created_at
+      LIMIT ?`,
   ).bind(Math.max(1, Math.min(500, maxAddresses))).all<{ address: string }>();
 
   const summary: ScanAllResult = { addresses: 0, stored: 0, duplicates: 0, rejected: 0, errors: [] };
@@ -170,13 +182,23 @@ export interface ApplyResult {
  * пропускается: зачислять некому. Всё остальное идёт через `creditDeposit`,
  * который держит идемпотентность и хеш-цепочку.
  */
-export async function applyDeposits(db: D1Database, now: number, limit = 100): Promise<ApplyResult> {
+export interface ApplyDepositOptions {
+  /** Runtime that issued the legacy TRON address: needed to preserve its explorer. */
+  network?: 'nile' | 'mainnet';
+}
+
+export async function applyDeposits(
+  db: D1Database,
+  now: number,
+  limit = 100,
+  options: ApplyDepositOptions = {},
+): Promise<ApplyResult> {
   const { results } = await db.prepare(
     `SELECT e.txid, e.event_index, e.to_addr, e.amount_micro
        FROM pay_chain_events e
        LEFT JOIN pay_ledger l
          ON l.idem_key = 'dep:' || e.txid || ':' || e.event_index
-      WHERE l.id IS NULL AND e.status = 'success'
+      WHERE l.id IS NULL AND e.status = 'success' AND e.chain = 'tron'
       ORDER BY e.block_height, e.event_index
       LIMIT ?`,
   ).bind(Math.max(1, Math.min(500, limit))).all<{
@@ -186,13 +208,13 @@ export async function applyDeposits(db: D1Database, now: number, limit = 100): P
   const out: ApplyResult = { credited: 0, duplicated: 0, unknownAddress: 0, processed: 0 };
   for (const event of results ?? []) {
     out.processed += 1;
-    const owner = await db.prepare('SELECT user_id FROM pay_addresses WHERE address = ? AND active = 1')
+    const owner = await db.prepare("SELECT user_id FROM pay_addresses WHERE address = ? AND chain = 'tron'")
       .bind(String(event.to_addr)).first<string>('user_id');
     if (!owner) {
       // Адрес без владельца больше не проверяем: иначе cron будет ходить по
       // нему вечно. Если адрес когда-нибудь появится, событие можно вернуть
       // в статус `success` вручную — сумма и txid сохранены.
-      await db.prepare("UPDATE pay_chain_events SET status = 'orphan' WHERE txid = ? AND event_index = ?")
+      await db.prepare("UPDATE pay_chain_events SET status = 'orphan' WHERE chain = 'tron' AND txid = ? AND event_index = ?")
         .bind(String(event.txid), Number(event.event_index)).run();
       out.unknownAddress += 1;
       continue;
@@ -203,6 +225,9 @@ export async function applyDeposits(db: D1Database, now: number, limit = 100): P
       userId: String(owner),
       address: String(event.to_addr),
       amountMicro: Number(event.amount_micro),
+      chain: 'tron',
+      asset: 'USDT',
+      network: options.network ?? '',
     }, now);
     if (credit.credited) out.credited += 1;
     else out.duplicated += 1;

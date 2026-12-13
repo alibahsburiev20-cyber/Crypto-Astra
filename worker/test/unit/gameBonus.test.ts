@@ -55,11 +55,12 @@ describe('интерфейс: шкала уровня и бонусы', () => {
 });
 
 describe('интерфейс: магазин и скины', () => {
-  it('магазин стоит в главном меню игры, а не только отдельной страницей', () => {
-    expect(html).toContain('href="/pay.html"');
-    expect(html).toContain('data-nav="/pay.html"');
-    expect(html).toContain('Магазин');
-    expect(app).toContain("querySelectorAll('[data-nav]')");
+  it('магазин — внутренний SPA-раздел меню, дока и экранов игры', () => {
+    expect((html.match(/data-view="shop"/g) ?? []).length).toBe(2);
+    expect(html).not.toContain('data-nav="/pay.html"');
+    expect(app).toContain("view === 'shop' ? renderShopScreen()");
+    expect(app).toContain('mountPayScreen(shopScreen');
+    expect(app).toContain("setView('shop')");
     expect(readFileSync(new URL('client/icons/nav/pay.png', root)).subarray(1, 4).toString()).toBe('PNG');
   });
 

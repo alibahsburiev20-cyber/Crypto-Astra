@@ -1,23 +1,16 @@
-// Шкала денег и пересчёт «число из блокчейна ↔ микрорубли… то есть micro-USDT».
+// Пересчёт значения из EVM-токена в целые micro-доллары для Astra Pay.
 //
-// Внутри проекта сумма всегда в `micro`: 1 USDT = 1 000 000 micro. Журнал
-// (`pay_ledger`), цены товаров, лимиты выплат и остатки — всё в этих единицах,
-// и сеть на них не влияет.
+// Баланс и цены хранятся в миллионных долях доллара. Новые депозиты принимаются
+// в USDC на BNB Chain и Polygon; старые USDT/TRON-записи остаются в истории и
+// используют ту же шкалу 1:1, поэтому баланс и хеш-цепочку журнала мигрировать
+// не требуется.
 //
-// А вот *в блокчейне* у USDT разное число знаков:
-//
-//   * TRON (TRC-20)   — 6 знаков, то есть 1 USDT = 1 000 000 → совпадает с micro;
-//   * Ethereum/Polygon — 6 знаков, то же самое;
-//   * BNB Chain (BEP-20, Binance-Peg BSC-USD) — **18 знаков**: 1 USDT = 1e18.
-//
-// Именно поэтому переезд на BSC начинается отсюда, а не с «поменять константу
-// сети»: на 18-значной сети TRON-парсер либо отвергает нормальную сумму
-// (у него потолок 16 цифр), либо — что хуже — читает её в триллион раз меньше.
-//
-// Все пересчёты идут через `BigInt`. `number` здесь не годится: 1e18 больше
-// `Number.MAX_SAFE_INTEGER`, и на `number` разряды терялись бы молча.
+// Точность токена зависит от сети: Binance-Peg USDC на BNB — 18 знаков, native
+// USDC на Polygon — 6. TRON/USDT оставлен только для чтения старых записей и
+// совместимости исторических операций; новые депозиты по нему не принимаются.
+// Все пересчёты идут через `BigInt`, потому что 1e18 больше безопасного `number`.
 
-/** Внутренняя единица: 1 USDT. */
+/** Внутренняя единица: 1 USD-credit. */
 export const MICRO = 1_000_000;
 
 /** Больше этого числа микро-единиц JS не различает точно — дальше только BigInt. */
@@ -31,18 +24,15 @@ export type PayChain = 'tron' | 'bsc' | 'polygon';
 
 export const PAY_CHAINS: readonly PayChain[] = ['tron', 'bsc', 'polygon'];
 
-/**
- * Знаки USDT в сети. Единственный источник правды для всех пересчётов.
- *
- * Polygon — 6 (USDT0 = обычный ERC-20 Tether-шкалы), BNB — 18 (Binance-Peg).
- * Перепутать их — значит зачислить в миллион раз меньше или отвергнуть нормальную
- * сумму, поэтому таблица полная: новой сети в ней нет, пока не дописан пересчёт.
- */
-export const USDT_ONCHAIN_DECIMALS: Record<PayChain, number> = {
-  tron: 6,
-  bsc: 18,
-  polygon: 6,
+/** Знаки принимаемого актива по цепи; это полный список поддерживаемых рельс. */
+export const ASSET_ONCHAIN_DECIMALS: Record<PayChain, number> = {
+  tron: 6, // Только исторический TRON USDT.
+  bsc: 18, // Binance-Peg USDC.
+  polygon: 6, // Native USDC.
 };
+
+/** Старое имя сохраняется для модулей и данных, созданных до перехода на USDC. */
+export const USDT_ONCHAIN_DECIMALS = ASSET_ONCHAIN_DECIMALS;
 
 /** Имена сети, которые принимает `PAY_CHAIN`. Одно и то же — `bsc` и `bnb`. */
 const PAY_CHAIN_ALIASES: Record<string, PayChain> = {
@@ -66,12 +56,15 @@ export function isPayChain(value: unknown): value is PayChain {
   return value === 'tron' || value === 'bsc' || value === 'polygon';
 }
 
-export function usdtDecimals(chain: PayChain): number {
-  const decimals = USDT_ONCHAIN_DECIMALS[chain];
+export function assetDecimals(chain: PayChain): number {
+  const decimals = ASSET_ONCHAIN_DECIMALS[chain];
   // Не «undefined, поделим на 1»: неизвестная сеть обязана остановить расчёт.
   if (!Number.isInteger(decimals)) throw new AmountError('unknown_chain');
   return decimals;
 }
+
+/** @deprecated Историческое имя; шкала теперь описывает USDC + старые записи. */
+export const usdtDecimals = assetDecimals;
 
 export class AmountError extends Error {
   readonly code: string;
@@ -89,7 +82,7 @@ export class AmountError extends Error {
  * Для 6-значной сети это 1 (числа из сети и есть micro), для 18-значной — 1e12.
  */
 export function scalePerMicro(chain: PayChain): bigint {
-  const decimals = usdtDecimals(chain);
+  const decimals = assetDecimals(chain);
   if (decimals < 6) throw new AmountError('chain_decimals_too_small');
   return 10n ** BigInt(decimals - 6);
 }
@@ -158,7 +151,7 @@ export function microToChainValue(micro: unknown, chain: PayChain): bigint {
 export function formatChainValue(value: unknown, chain: PayChain): string {
   const text = digits(value);
   if (!text) throw new AmountError('bad_chain_value');
-  const decimals = usdtDecimals(chain);
+  const decimals = assetDecimals(chain);
   const padded = text.padStart(decimals + 1, '0');
   const whole = padded.slice(0, padded.length - decimals);
   const frac = padded.slice(padded.length - decimals).replace(/0+$/, '');

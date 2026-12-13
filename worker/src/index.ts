@@ -2,19 +2,23 @@ import { syncArchive } from './archive';
 import { cleanupAuthLimits } from './auth/rateLimit';
 import { ensureArchiveSchema } from './db/bootstrap';
 import { payFlags } from './pay/flags';
-import { chainSpec, evmChainSpecs } from './pay/chain';
-import { applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
+import { enabledDepositChains, evmChainSpecs } from './pay/chain';
+import { APPLY_PER_PASS, applyEvmDeposits, bscActiveAddresses, scanEvmBlocks } from './pay/evm/deposits';
 import { createEvmRpc } from './pay/evm/rpc';
-import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
 import { applyDeposits, scanAll, trongridFetcher } from './pay/monitor';
-import { tronApiBase } from './pay/tron/contracts';
+import { tronApiBase, usdtContracts } from './pay/tron/contracts';
+import { applyEvmPayoutConfirmations } from './pay/evm/payouts';
+import {
+  applyEvmSweepConfirmations, evmSweepSignerClient, resumeEvmSweepIntents, runEvmSweep, SWEEP_CONFIRM,
+} from './pay/evm/sweeps';
+import { formatPayoutQueueReport, maxGasPriceWei, resumeEvmPayoutIntents, runEvmPayoutQueue } from './pay/evm/payoutSend';
 import { ensurePaySchema } from './pay/schema';
 import { pruneChainEvents } from './pay/cleanup';
 import { reconcileDaily } from './pay/reconcile';
-import { usdtContracts } from './pay/tron/contracts';
 import { cleanupSessions } from './auth/sessions';
 import type { Env } from './env';
 import { floodCheck } from './http/floodGuard';
+import { PING_BUDGET_MS, pingShifts, runPings, worldsForShift } from './ops/pings';
 import { route } from './http/router';
 import { staticResponse } from './http/static';
 import { withBudget } from './ops/guard';
@@ -65,13 +69,21 @@ export default {
   },
   // Часовой cron — страховка, если будильник мира не сработал. Сверка и рейсы живут в alarm мира.
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
+    const startedAt = Date.now();
     const ids = await worldIds(env);
-    for (const id of ids) {
-      try {
-        await env.WORLD.get(env.WORLD.idFromName(id)).poke();
-      } catch (e) {
-        console.error('poke failed', id, e);
-      }
+    // Обход по сменам и с дедлайном: раньше каждый мир будили подряд и без
+    // ожидания — на полной деревне это значило либо съесть весь лимит запросов
+    // Durable Objects (и оставить игроков без действий), либо увязнуть в одном
+    // зависшем изоляте так, что до денег и архива cron уже не дошёл бы.
+    const shifts = pingShifts(env.WORLD_PING_SHIFTS);
+    const due = worldsForShift(ids, shifts, new Date(startedAt).getUTCHours());
+    const pings = await runPings(
+      due,
+      (id) => env.WORLD.get(env.WORLD.idFromName(id)).poke(),
+      { deadlineAt: startedAt + PING_BUDGET_MS },
+    );
+    if (pings.failed || pings.skipped) {
+      console.log('world pings', { shifts, worlds: ids.length, due: due.length, ...pings });
     }
     // Архив: снимки миров в R2 (если бакет подключён) и историю сезонов в D1.
     // Таблицы создаём сами: деплой идёт из браузера, `wrangler d1 migrations`
@@ -83,90 +95,145 @@ export default {
     if (pay.payments) await ensurePaySchema(env.DB);
     // Приём денег: смотрим блокчейн и превращаем найденное в баланс. Только при
     // включённом флаге и только подтверждённые переводы. Ошибка сети не валит cron.
-    if (pay.deposits && pay.chainConfigError) {
-      // `PAY_CHAIN` с опечаткой: деньги не ищем вообще, но и не молчим — иначе
-      // «депозиты не пришли» будет выглядеть как проблема игрока.
-      console.error('pay deposits paused: неизвестное PAY_CHAIN', { value: String(env.PAY_CHAIN ?? '') });
-    } else if (pay.deposits) {
-      // Сканер выбирается по цепи, а не «оба сразу»: смотреть обе сети можно, но
-      // тогда одна из них крутит сеть впустую, и в логах непонятно, где деньги.
-      const spec = chainSpec(env, pay);
-      if (spec.chain === 'tron') {
-        try {
-          const summary = await scanAll(env.DB, {
-            fetchJson: trongridFetcher(env.TRONGRID_API_KEY),
-            contracts: usdtContracts(env, pay.network),
-            apiBase: tronApiBase(pay.network),
-          }, Date.now(), 20);
-          const applied = await applyDeposits(env.DB, Date.now(), 100);
-          if (summary.stored || summary.errors.length || applied.credited) {
-            console.log('pay monitor', summary, applied);
-          }
-        } catch (e) {
-          console.error('pay monitor failed', e);
-        }
+    if (pay.deposits) {
+      if (pay.chainConfigError) {
+        // Unknown PAY_CHAIN / EVM list pauses new rails, not recovery of old TRON transfers.
+        console.error('pay USDC deposits paused: invalid network configuration', { detail: pay.chainConfigDetail });
       } else {
-        // EVM-рельс: каждую включённую сеть сканируем своим проходом. «Одна
-        // сеть на воркер» было верно, пока сеть была одна; с двумя выборка
-        // `WHERE chain = 'bsc'` означала бы «polygon-адреса игрока никто не
-        // смотрит», и выглядело бы это как «игрок не прислал», а не как наша
-        // ошибка. Курсор при этом отдельный на пару (сеть, контракт) — высоты
-        // в разных цепях несопоставимы.
-        for (const rail of evmChainSpecs(env, pay)) {
-          if (!rail.ready.deposits || !rail.contract) {
-            // Рельс выбран, но не дописан: молча молчать нельзя, иначе «депозиты
-            // не пришли» будет выглядеть как проблема игрока.
-            console.error('pay deposits paused', { chain: rail.chain, reason: rail.ready.reason });
-            continue;
-          }
-          try {
-            const addresses = await bscActiveAddresses(env.DB, undefined, rail.chain);
-            const scanned = await scanEvmBlocks(env.DB, {
-              rpc: createEvmRpc({ url: rail.apiBase, fetchImpl: fetch }),
-              contract: rail.contract,
-              chain: rail.chain,
-              confirmations: rail.confirmations,
-              addresses,
-            }, Date.now());
-            const applied = await applyEvmDeposits(env.DB, rail.contract, Date.now(), 100, rail.chain);
-            if (scanned.stored || scanned.error || applied.credited || applied.orphan) {
-              console.log('pay monitor evm', { chain: rail.chain }, scanned, applied);
+        const depositConfig = enabledDepositChains(env);
+        if (depositConfig.error || !depositConfig.chains.length) {
+          console.error('pay USDC deposits paused: no scanned network', { error: depositConfig.error || 'no_network' });
+        } else {
+          // Each enabled EVM network uses its own exact USDC contract and cursor.
+          for (const rail of evmChainSpecs(env, pay).filter((item) => depositConfig.chains.includes(item.chain))) {
+            if (!rail.ready.deposits || !rail.contract || rail.asset !== 'USDC') {
+              console.error('pay USDC deposits paused', { chain: rail.chain, asset: rail.asset, reason: rail.ready.reason });
+              continue;
             }
-          } catch (e) {
-            console.error('pay monitor evm failed', rail.chain, e);
+            try {
+              const addresses = await bscActiveAddresses(env.DB, undefined, rail.chain);
+              const scanned = await scanEvmBlocks(env.DB, {
+                rpc: createEvmRpc({ url: rail.apiBase, fetchImpl: fetch }),
+                contract: rail.contract,
+                chain: rail.chain,
+                confirmations: rail.confirmations,
+                addresses,
+              }, Date.now());
+              const applied = await applyEvmDeposits(
+                env.DB, rail.contract, Date.now(), APPLY_PER_PASS, rail.chain, pay.network,
+              );
+              if (scanned.stored || scanned.error || applied.credited || applied.orphan) {
+                console.log('pay monitor evm', { chain: rail.chain, asset: rail.asset }, scanned, applied);
+              }
+            } catch (e) {
+              console.error('pay monitor evm failed', rail.chain, e);
+            }
           }
         }
       }
-      // Отдельная страховка на случай переезда: активные адреса старой цепи,
-      // которые новый сканер никогда не найдёт. Деньги на них не потеряны, но
-      // сами они не зачтутся — об этом надо узнать до анонса, а не после.
+
+    }
+
+    // Backward compatibility: keep scanning every previously issued TRON
+    // address for late USDT transfers. This runs while the payment ledger is
+    // available even if new deposits are paused, and never issues TRON addresses.
+    if (pay.payments) {
       try {
-        const stranded = await env.DB.prepare(
-          "SELECT COUNT(*) AS n FROM pay_addresses WHERE active = 1 AND chain = 'tron'",
-        ).first<number>('n');
-        if (Number(stranded ?? 0) > 0 && spec.chain !== 'tron') {
-          console.error('pay: активные TRON-адреса при другой цепи', { count: Number(stranded), chain: spec.chain });
+        const legacyScanned = await scanAll(env.DB, {
+          fetchJson: trongridFetcher(env.TRONGRID_API_KEY),
+          contracts: usdtContracts(env, pay.network),
+          apiBase: tronApiBase(pay.network),
+        }, Date.now(), 20);
+        const legacyApplied = await applyDeposits(env.DB, Date.now(), 100, { network: pay.network });
+        if (legacyScanned.stored || legacyScanned.errors.length || legacyApplied.credited) {
+          console.log('pay monitor legacy tron', legacyScanned, legacyApplied);
         }
       } catch (e) {
-        console.error('pay stranded check failed', e);
+        console.error('pay legacy TRON monitor failed', e);
       }
     }
 
-    // Подтверждение выплат по квитанции сети. Без этого шага заявка висела бы в
-    // `sent` до ручного нажатия «подтвердить»: деньги ушли, а баланс игрока
-    // «в обработке» неделями. Работает только там, где рельс дописан.
-    if (pay.payouts) {
-      // По каждой EVM-сети, а не «по активной»: заявка живёт в `pay_withdrawals`
-      // со своей колонкой `chain`, и проверять polygon-перевод через BNB-RPC —
-      // значит «заявка висит в sent, пока кто-то не нажмёт кнопку руками».
-      for (const rail of evmChainSpecs(env, pay)) {
-        if (!rail.ready.payouts || !rail.contract) continue;
-        try {
-          const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
-          const res = await applyEvmPayoutConfirmations(env.DB, rpc, rail.confirmations, Date.now(), rail.chain);
-          if (res.checked) console.log('pay payouts confirm', { chain: rail.chain, ...res });
-        } catch (e) {
-          console.error('pay payouts confirm failed', rail.chain, e);
+    // Подтверждение и восстановление уже начатых EVM-выплат идёт даже при
+    // PAYOUTS_ENABLED=off: стоп закрывает НОВЫЕ отправки, но не отменяет
+    // транзакцию, которая уже могла попасть в мемпул. Recovery повторяет только
+    // raw bytes, сохранённые до первого RPC-вызова; новой выплаты не создаёт.
+    // По каждой сети отдельно: Polygon через BNB-RPC означал бы вечный pending.
+    for (const rail of evmChainSpecs(env, pay)) {
+      if (!rail.ready.payouts || !rail.contract || !rail.apiBase) continue;
+      try {
+        const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
+        const now = Date.now();
+        const res = await applyEvmPayoutConfirmations(env.DB, rpc, rail.confirmations, now, rail.chain);
+        if (res.checked) console.log('pay payouts confirm', { chain: rail.chain, ...res });
+        const resumed = await resumeEvmPayoutIntents(env.DB, rpc, rail.chain, now);
+        if (resumed.checked || resumed.expired) console.log('pay payouts recovery', { chain: rail.chain, ...resumed });
+      } catch (e) {
+        console.error('pay payouts confirm failed', rail.chain, e);
+      }
+    }
+
+    // Автомат выплат: отправить очередь `reserved`, а не ждать руки оператора.
+    // Включается ДВУМЯ флагами: `PAYOUTS_ENABLED` (выплаты разрешены) и
+    // `PAY_AUTORUN` (разрешено уходить самим). Без второго cron видит очередь и
+    // молчит — «включил выплаты, и деньги пошли без человека» не должно
+    // следовать из одной строчки в конфиге.
+    if (pay.payouts && pay.autorun) {
+      try {
+        const report = await runEvmPayoutQueue(env, { flags: pay });
+        if (report.attempted || report.stopped) console.log('pay payouts autorun', report, formatPayoutQueueReport(report));
+      } catch (e) {
+        console.error('pay payouts autorun failed', e);
+      }
+    }
+
+    // Подтверждение и восстановление EVM-сборов тоже продолжается при
+    // SWEEP_ENABLED=off: стоп запрещает новые сборы, но уже подписанный raw tx
+    // мог попасть в мемпул. Recovery повторяет только те же сохранённые bytes.
+    // Сам запуск нового сбора ниже остаётся закрыт флагами.
+    for (const rail of evmChainSpecs(env, pay)) {
+      if (!rail.contract || !rail.apiBase) continue;
+      try {
+        const rpc = createEvmRpc({ url: rail.apiBase, fetchImpl: fetch });
+        const now = Date.now();
+        const res = await applyEvmSweepConfirmations(env.DB, rpc, rail.confirmations, now, rail.chain);
+        if (res.checked) console.log('pay sweeps confirm', { chain: rail.chain, ...res });
+        const resumed = await resumeEvmSweepIntents(env.DB, rpc, rail.chain, now);
+        if (resumed.checked || resumed.expired) console.log('pay sweeps recovery', { chain: rail.chain, ...resumed });
+      } catch (e) {
+        console.error('pay sweeps confirm failed', rail.chain, e);
+      }
+    }
+
+    if (pay.sweep) {
+      // Раз в сутки (ночной cron) — и сам сбор, если включён `PAY_AUTORUN`.
+      // Ключ идемпотентности привязан к UTC-дню, поэтому повторный проход в тот
+      // же день ничего не увели дважды; адрес без нативки на газ пропускается и
+      // попадает в отчёт (`no_gas`), а не валит весь обход.
+      const destination = String(env.PAY_HOT_ADDRESS ?? '').trim();
+      if (pay.autorun && controller.cron === '0 3 * * *' && destination) {
+        for (const rail of evmChainSpecs(env, pay)) {
+          if (!rail.contract || !rail.apiBase || !rail.chainId) continue;
+          try {
+            const result = await runEvmSweep({
+              db: env.DB,
+              rpc: createEvmRpc({ url: rail.apiBase, fetchImpl: fetch }),
+              signer: evmSweepSignerClient(env),
+              chain: rail.chain,
+              chainId: rail.chainId,
+              contract: rail.contract,
+              network: pay.network,
+              destination,
+              actor: 'cron',
+              idemKey: `auto:${new Date(Date.now()).toISOString().slice(0, 10)}`,
+              dryRun: false,
+              confirm: SWEEP_CONFIRM,
+              maxGasPriceWei: maxGasPriceWei(rail.chain, env.PAY_MAX_GAS_PRICE_WEI),
+              now: Date.now(),
+            });
+            console.log('pay sweep autorun', { chain: rail.chain, total: result.total, rows: result.rows.length, skipped: result.skipped.length });
+          } catch (e) {
+            console.error('pay sweep autorun failed', rail.chain, e);
+          }
         }
       }
     }

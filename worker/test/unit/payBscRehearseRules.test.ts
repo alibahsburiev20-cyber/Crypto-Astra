@@ -30,7 +30,7 @@ describe('прогон: конфигурация', () => {
   });
 
   it('пустой контракт — fatal: приём сам выключается', () => {
-    const v = checkChainEnv({ PAY_CHAIN: 'bsc', PAY_NETWORK: 'testnet', PAY_EVM_CONTRACT: '' });
+    const v = checkChainEnv({ PAY_CHAIN: 'bsc', PAY_NETWORK: 'testnet', PAY_USDC_CONTRACT_BNB: '' });
     expect(v.fatal).toBe(true);
     expect(v.checks.some((c) => c.step === 'контракт' && c.status === 'fail')).toBe(true);
   });
@@ -39,7 +39,7 @@ describe('прогон: конфигурация', () => {
     const v = checkChainEnv({
       PAY_CHAIN: 'bsc',
       PAY_NETWORK: 'testnet',
-      PAY_EVM_CONTRACT: CONTRACT,
+      PAY_USDC_CONTRACT_BNB: CONTRACT,
       PAY_EVM_RPC: 'https://example.com',
       PAY_EVM_CONFIRMATIONS: '3',
       PAY_HOT_ADDRESS: 'TAzT9Qz1zaK5bJiLTNA8yPq1i7VJkXjnPB',
@@ -47,11 +47,24 @@ describe('прогон: конфигурация', () => {
     expect(v.checks.some((c) => c.step === 'кошелёк' && c.status === 'fail')).toBe(true);
   });
 
+  it('worker testnet alias nile is accepted for the rehearsal', () => {
+    const v = checkChainEnv({
+      PAY_CHAIN: 'bsc',
+      PAY_NETWORK: 'nile',
+      PAY_USDC_CONTRACT_BNB: CONTRACT,
+      PAY_EVM_RPC: 'https://example.com',
+      PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
+    });
+    expect(v.fatal).toBe(false);
+    expect(v.network).toBe('testnet');
+    expect(v.expectedChainId).toBe(97);
+  });
+
   it('полная тестовая конфигурация проходит, а боевые флаги не мешают', () => {
     const v = checkChainEnv({
       PAY_CHAIN: 'bsc',
       PAY_NETWORK: 'testnet',
-      PAY_EVM_CONTRACT: CONTRACT,
+      PAY_USDC_CONTRACT_BNB: CONTRACT,
       PAY_EVM_RPC: 'https://example.com',
       PAY_EVM_CONFIRMATIONS: '3',
       PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
@@ -65,7 +78,7 @@ describe('прогон: конфигурация', () => {
       PAY_CHAIN: 'polygon',
       PAY_NETWORK: 'testnet',
       PAY_EVM_CHAINS: 'polygon',
-      PAY_EVM_CONTRACT_POL: CONTRACT,
+      PAY_USDC_CONTRACT_POL: CONTRACT,
       PAY_EVM_RPC_POL: 'https://amoy.example/rpc',
       PAY_EVM_CONFIRMATIONS_POL: '12',
       PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
@@ -83,7 +96,7 @@ describe('прогон: конфигурация', () => {
     const v = checkChainEnv({
       PAY_CHAIN: 'polygon',
       PAY_NETWORK: 'testnet',
-      PAY_EVM_CONTRACT_POL: CONTRACT,
+      PAY_USDC_CONTRACT_POL: CONTRACT,
       PAY_EVM_RPC_POL: 'https://amoy.example/rpc',
       PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
     });
@@ -96,17 +109,17 @@ describe('прогон: конфигурация', () => {
       PAY_CHAIN: 'polygon',
       PAY_NETWORK: 'testnet',
       PAY_EVM_CHAINS: 'polygon',
-      PAY_EVM_CONTRACT: CONTRACT,
+      PAY_USDC_CONTRACT_BNB: CONTRACT,
       PAY_EVM_RPC_POL: 'https://amoy.example/rpc',
       PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
     });
-    expect(v.checks.some((c) => c.step === 'контракт' && /PAY_EVM_CONTRACT_POL/.test(c.reason))).toBe(true);
+    expect(v.checks.some((c) => c.step === 'контракт' && /PAY_USDC_CONTRACT_POL/.test(c.reason))).toBe(true);
   });
 
   it('1 подтверждение на тестнете — не fatal, но и на проде мало', () => {
     const base = {
       PAY_CHAIN: 'bsc',
-      PAY_EVM_CONTRACT: CONTRACT,
+      PAY_USDC_CONTRACT_BNB: CONTRACT,
       PAY_EVM_RPC: 'https://example.com',
       PAY_HOT_ADDRESS: '0x' + '33'.repeat(20),
     };
@@ -117,7 +130,7 @@ describe('прогон: конфигурация', () => {
 });
 
 describe('прогон: зачисление', () => {
-  it('шкала 18 знаков: 1 USDT = 1e18 raw', () => {
+  it('шкала 18 знаков: 1 USDC = 1e18 raw', () => {
     expect(microToRaw(1_000_000, 18)).toBe(10n ** 18n);
     expect(microToRaw(5_000_000, 18)).toBe(5n * 10n ** 18n);
   });
@@ -141,7 +154,7 @@ describe('прогон: зачисление', () => {
   it('ровно та сумма — ok', () => {
     const v = depositVerdict({ expectedMicro: 5_000_000, creditedMicro: 5_000_000, events: 1, cursor: 123 });
     expect(v.status).toBe('ok');
-    expect(v.reason).toContain('5.0 USDT');
+    expect(v.reason).toContain('5.0 USD');
   });
 
   it('повторный проход не двигает баланс', () => {
@@ -224,8 +237,8 @@ describe('прогон: учёт и границы подписанта', () => 
     expect(v.checks[0].status).toBe('skip');
   });
 
-  it('allowlist контракта расходится с PAY_EVM_CONTRACT — fail', () => {
-    const v = signerGuardsCheck({ env: { SIGNER_PRIVATE_KEY: 'x', SIGNER_EVM_CONTRACT: '0x' + '99'.repeat(20) }, contract: CONTRACT, chainId: 97, amountMicro: 1 });
+  it('allowlist контракта расходится с PAY_USDC_CONTRACT_BNB — fail', () => {
+    const v = signerGuardsCheck({ env: { SIGNER_PRIVATE_KEY: 'x', SIGNER_EVM_USDC_CONTRACT_BNB: '0x' + '99'.repeat(20) }, contract: CONTRACT, chainId: 97, amountMicro: 1 });
     expect(v.status).toBe('fail');
   });
 
@@ -250,7 +263,7 @@ describe('прогон: итог', () => {
     expect(s.headline).toContain('адрес');
   });
 
-  it('формат USDT режет хвостовые нули', () => {
+  it('формат micro режет хвостовые нули', () => {
     expect(formatUsdt(5_000_000n)).toBe('5.0');
     expect(formatUsdt(5_500_000n)).toBe('5.5');
     expect(formatUsdt(0)).toBe('0.0');

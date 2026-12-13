@@ -1,4 +1,4 @@
-// Выплата USDT BEP-20: собрать транзакцию → подписать в Signer → отправить в сеть.
+// EVM-выплата в USDC: собрать транзакцию → подписать в Signer → отправить в сеть.
 //
 // Это EVM-близнец `pay/broadcast.ts` (TRON). Разница не в словах, а в деталях:
 //   * транзакцию собираем сами, а не просим у ноды — в EVM «unsigned» в сеть не
@@ -72,13 +72,13 @@ export function buildPayoutTx(input: {
   maxFeePerGas: bigint;
   maxPriorityFeePerGas: bigint;
   gasLimit?: bigint;
-  /** Для какой EVM-сети собираем: шкала USDT в ней (18 в BNB, 6 в Polygon). */
+  /** Для какой EVM-сети собираем: шкала USDC (18 знаков в BNB, 6 в Polygon). */
   chain?: PayChain;
 }): EvmTxFields {
   if (!Number.isSafeInteger(input.amountMicro) || input.amountMicro <= 0) throw new BroadcastError('bad_amount');
   const chain: PayChain = input.chain ?? 'bsc';
-  // Перевод на 18-значной сети обязан быть точным до micro: иначе «отдали 1 USDT»,
-  // а в сети ушло 0.999999999999.
+  // Перевод на 18-значной сети обязан быть точным до USD-credit micro: иначе
+  // списали 1 USD-credit, а в сети ушло 0.999999999999 USDC.
   //
   // Шкала — network-зависимая, и это не деталь: собранное в 18 знаков число для
   // Polygon (6 знаков) означает «в 1e12 раз больше», чем просил игрок. Транзакция
@@ -108,7 +108,8 @@ export interface PayoutGas {
  * Комиссия и следующий номер счёта. У части нод `eth_feeHistory` не отдаётся — тогда
  * берём `eth_gasPrice` и удваиваем, чтобы транзакция не зависла в мемпуле.
  *
- * Ставку считаем здесь и больше нигде: `maxFeePerGas` из `sendUsdtEvm` строится на
+ * Ставку считаем здесь и больше нигде: `maxFeePerGas` из совместимого legacy-имени
+ * `sendUsdtEvm` строится на
  * этих же числах, и проверка «не дороже ли газ, чем перевод» обязана стоять до
  * подписи, иначе она проверяет уже подписанное.
  */
@@ -144,7 +145,7 @@ export interface SendInput {
   nonce?: number;
   maxGasPriceWei?: bigint;
   /**
-   * Сеть выплаты: `bsc` (18 знаков USDT) или `polygon` (6). По умолчанию BNB —
+   * Сеть выплаты: `bsc` (18 знаков USDC) или `polygon` (6). По умолчанию BNB —
    * ради вызовов, где сеть уже известна из конфигурации; выплаты в Polygon обязаны
    * передавать её явно, иначе сумма в `data` вырастет в 1e12 раз.
    */
@@ -166,7 +167,17 @@ export interface SendResult {
  * Порядок проверок такой, чтобы до сети не ушло ничего подписанного, если
  * конфигурация врёт: цепь, кошелёк и контракт сверяются до подписи.
  */
-export async function sendUsdtEvm(rpc: EvmRpc, signer: EvmSignerClient, input: SendInput): Promise<SendResult> {
+/**
+ * Подписать, но пока не отправлять. Возвращаемые байты можно надёжно сохранить
+ * в D1 до сетевого запроса: если ответ RPC потеряется, повторяется та же
+ * транзакция с тем же nonce и txid, а не новая выплата.
+ */
+/** Legacy export name: this EVM payout path signs the configured USDC token. */
+export async function prepareUsdtEvm(
+  rpc: EvmRpc,
+  signer: EvmSignerClient,
+  input: SendInput,
+): Promise<SendResult> {
   if (!/^0x[0-9a-f]{40}$/.test(String(input.contract ?? '').toLowerCase())) throw new BroadcastError('bad_contract');
   if (!/^0x[0-9a-f]{40}$/.test(String(input.recipient ?? '').toLowerCase())) throw new BroadcastError('bad_recipient');
   if (input.recipient.toLowerCase() === input.contract.toLowerCase()) throw new BroadcastError('recipient_is_contract');
@@ -205,14 +216,12 @@ export async function sendUsdtEvm(rpc: EvmRpc, signer: EvmSignerClient, input: S
       data: tx.data,
     },
     signingHash: signingHash(tx),
-    // `contract` не отправляем: allowlist у Signer свой (`SIGNER_EVM_CONTRACT`),
-    // и если он разойдётся с `PAY_EVM_CONTRACT`, подпись не выдаётся.
+    // `contract` не отправляем: Signer сверяет `to` с USDC-контрактом по chainId;
+    // mainnet закреплён в коде, testnet overrides задаются через `SIGNER_EVM_USDC_CONTRACT_*`.
     recipient: input.recipient,
     amountMicro: input.amountMicro,
   });
 
-  // «Ключ не от того кошелька» — самый дорогой из тихих багов: транзакция ушла бы
-  // с пустого адреса, а заявка повисла бы в `broadcasting`.
   if (signer_.from && signer_.from.toLowerCase() !== input.owner.toLowerCase()) {
     throw new BroadcastError('hot_address_mismatch');
   }
@@ -224,20 +233,36 @@ export async function sendUsdtEvm(rpc: EvmRpc, signer: EvmSignerClient, input: S
     if (e instanceof TxError) throw new BroadcastError(`bad_signature:${e.message}`);
     throw e;
   }
+  const txid = bytesToHex(keccak256(hexToBytes(raw.slice(2))));
+  return { txid, signature: signer_.signature, raw, nonce: tx.nonce, maxCostWei: tx.gasLimit * tx.maxFeePerGas };
+}
 
-  const txid = await rpc.sendRawTransaction(raw);
-  // Хеш подписанной транзакции = то, чем её зовут в сети. Сверяем с ответом ноды:
-  // несовпадение значит, что нода приняла не то, что мы собрали.
+/** Отправить уже сохранённые байты. Повтор этого вызова не создаёт вторую выплату. */
+export async function broadcastPreparedEvm(
+  rpc: Pick<EvmRpc, 'sendRawTransaction'>,
+  prepared: Pick<SendResult, 'txid' | 'raw'>,
+): Promise<string> {
+  const raw = String(prepared.raw ?? '').toLowerCase();
+  const txid = String(prepared.txid ?? '').toLowerCase();
+  if (!/^0x(?:[0-9a-f]{2})+$/.test(raw) || !/^[0-9a-f]{64}$/.test(txid)) {
+    throw new BroadcastError('bad_prepared_tx');
+  }
+  // Validate durable bytes locally before the external side effect. If D1 is
+  // corrupted or a row is edited, never broadcast bytes that do not match the
+  // txid operators and recovery use to track the transfer.
   const computed = bytesToHex(keccak256(hexToBytes(raw.slice(2))));
-  if (computed !== txid.toLowerCase()) throw new BroadcastError('tx_hash_mismatch');
+  if (computed !== txid) throw new BroadcastError('prepared_tx_hash_mismatch');
 
-  return {
-    txid,
-    signature: signer_.signature,
-    raw,
-    nonce: gas.nonce,
-    maxCostWei: tx.gasLimit * tx.maxFeePerGas,
-  };
+  const reported = await rpc.sendRawTransaction(raw);
+  if (reported.toLowerCase() !== txid) throw new BroadcastError('tx_hash_mismatch');
+  return txid;
+}
+
+/** Полный путь для вызывающих, которым не требуется durable intent в базе. */
+export async function sendUsdtEvm(rpc: EvmRpc, signer: EvmSignerClient, input: SendInput): Promise<SendResult> {
+  const prepared = await prepareUsdtEvm(rpc, signer, input);
+  await broadcastPreparedEvm(rpc, prepared);
+  return prepared;
 }
 
 /**

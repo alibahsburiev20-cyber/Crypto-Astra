@@ -30,6 +30,23 @@ export interface Env {
    * уходит в thrifty / lite / sleep вместо ошибки 1027.
    */
   REQUEST_BUDGET?: string;
+  /**
+   * Суточный бюджет игровых действий — обращений к Durable Object («миру»).
+   * По умолчанию 100 000, как и лимит запросов: на бесплатном плане у
+   * Durable Objects ровно столько же. Смысл отдельной переменной в том, что
+   * пачка действий из десяти операций — это ОДИН запрос Cloudflare и ДЕСЯТЬ
+   * действий, и измерять их одним счётчиком нельзя.
+   */
+  WORK_BUDGET?: string;
+  /**
+   * На сколько смен делить часовой обход миров. `4` (значение по умолчанию) —
+   * каждый мир будят раз в 4 часа вместо каждого часа: служебные задачи
+   * (регенерация топлива, сверка журнала) догоняют с опозданием, а всё, что
+   * видит игрок (конец рейса, готовое крафтовое изделие), будит мир сам — по
+   * своему будильнику. Это потолок в 4 раза больше по числу игроков на том же
+   * плане; `1` возвращает прежнее поведение.
+   */
+  WORLD_PING_SHIFTS?: string;
   /** Необязательный email оператора: если задан, он обязателен в заголовке. */
   ADMIN_EMAIL?: string;
   /**
@@ -68,16 +85,11 @@ export interface Env {
   SWEEP_ENABLED?: string;
   /** Создавать таблицы `pay_*` при выключенных деньгах — для проверки схемы. */
   PAY_SCHEMA_CHECK?: string;
-  /** `nile` (по умолчанию) или `mainnet`. Mainnet — только этап 12. */
+  /** `nile` (testnet) или `mainnet`; имена сохранены для совместимости конфигурации. */
   PAY_NETWORK?: string;
-  /** Адрес контракта USDT. Пусто — берётся стандартный для сети. */
+  /** Legacy TRON-USDT override for monitoring already-issued TRON addresses and old TRON helpers. */
   PAY_USDT_CONTRACT?: string;
-  /**
-   * Цепь, в которой ходят деньги: `tron` (по умолчанию) или `bsc`.
-   *
-   * Незнакомое значение деньги не включает и не переключает «на первое попавшееся»:
-   * оно выключает контур с причиной в `/pay/status.json`.
-   */
+  /** Активная сеть выплат/по умолчанию; новые депозиты разрешены только на EVM USDC. */
   PAY_CHAIN?: string;
   /**
    * Какие EVM-сети включены, списком: `bnb`, `polygon` или `bnb,polygon`.
@@ -89,21 +101,12 @@ export interface Env {
   PAY_EVM_CHAINS?: string;
   /** JSON-RPC для BSC. Пусто — публичный эндпоинт из `pay/evm/config.ts`. */
   PAY_EVM_RPC?: string;
-  /**
-   * USDT-контракт в EVM. Пусто — стандартный Binance-Peg BSC-USD для mainnet;
-   * в тестнете без него приём выключен (там каждый крутит свой токен).
-   */
-  PAY_EVM_CONTRACT?: string;
-  /**
-   * То же по-network: `PAY_EVM_CONTRACT_BNB` / `PAY_EVM_CONTRACT_POL`,
-   * `PAY_EVM_RPC_BNB` / `PAY_EVM_RPC_POL`,
-   * `PAY_EVM_CONFIRMATIONS_BNB` / `PAY_EVM_CONFIRMATIONS_POL`.
-   *
-   * Когда сетей две, общая переменная физически не может описать обе: она
-   * читается только как значение по умолчанию для BNB.
-   */
-  PAY_EVM_CONTRACT_BNB?: string;
-  PAY_EVM_CONTRACT_POL?: string;
+  /** Testnet USDC override for BNB; the mainnet address is pinned in pay/evm/config.ts. */
+  PAY_USDC_CONTRACT?: string;
+  /** Testnet USDC contract overrides per chain; legacy PAY_EVM_CONTRACT* are ignored. */
+  PAY_USDC_CONTRACT_BNB?: string;
+  PAY_USDC_CONTRACT_POL?: string;
+  /** RPC/подтверждения на каждую сеть. */
   PAY_EVM_RPC_BNB?: string;
   PAY_EVM_RPC_POL?: string;
   PAY_EVM_CONFIRMATIONS_BNB?: string;
@@ -112,6 +115,13 @@ export interface Env {
    * Потолок ставки газа в wei на выплату. Пусто = 20 gwei. Нужен, чтобы совет
    * ноды (`eth_feeHistory`) не превратился в «сожгли BNB на дорогом транзите».
    */
+  /**
+   * Автомат денег (`on`): cron отправляет очередь выплат и выполняет сбор без
+   * нажатия кнопки. Работает только вместе с соответствующим денежным флагом
+   * (`PAYOUTS_ENABLED` / `SWEEP_ENABLED`) и при включённом `PAYMENTS_ENABLED`.
+   * Пусто = «руками»: заявки ждут оператора.
+   */
+  PAY_AUTORUN?: string;
   PAY_MAX_GAS_PRICE_WEI?: string;
   /** Доля выручки магазина в призовой фонд сезона, % (по умолчанию 40). */
   POOL_PRIZE_SHARE?: string;

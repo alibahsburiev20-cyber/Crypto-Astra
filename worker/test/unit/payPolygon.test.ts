@@ -21,7 +21,7 @@ import { payBalanceMicro } from '../../src/pay/ledger';
 import { microToChainValue } from '../../src/pay/units';
 
 const flagsFor = (env: Record<string, string>) => payFlags(env as never);
-const POL_USDT = POLYGON_MAINNET.usdt.toLowerCase();
+const POL_USDC = POLYGON_MAINNET.usdc.toLowerCase();
 const PLAYER = '0x' + '11'.repeat(20);
 const STRANGER = '0x' + '99'.repeat(20);
 const TX = (n: string) => n.repeat(64).slice(0, 64);
@@ -31,45 +31,52 @@ describe('спецификация Polygon', () => {
   const env = { PAY_CHAIN: 'polygon', PAY_NETWORK: 'mainnet', PAYMENTS_ENABLED: 'on' } as never;
   const spec = chainSpec(env, flagsFor({ PAY_CHAIN: 'polygon', PAY_NETWORK: 'mainnet' }));
 
-  it('6 знаков, USDT0, 64 подтверждения — и всё это не от BNB', () => {
+  it('6 знаков, native USDC, 64 подтверждения — и всё это не от BNB', () => {
     expect(spec).toMatchObject({
       chain: 'polygon',
       decimals: 6,
-      contract: POL_USDT,
+      contract: POL_USDC,
       confirmations: 64,
       chainId: 137,
     });
-    expect(spec.label).toBe('Polygon PoS (USDT0)');
+    expect(spec.label).toBe('Polygon PoS · native USDC');
     expect(spec.explorerName).toBe('PolygonScan');
     // Отличия от BNB перечислены явно: если кто-то «обобщит» спеку одной
     // константой, упадёт именно этот тест.
     expect(spec.decimals).not.toBe(18);
-    expect(spec.contract).not.toBe(BSC_MAINNET.usdt.toLowerCase());
+    expect(spec.contract).not.toBe(BSC_MAINNET.usdc.toLowerCase());
     expect(spec.apiBase).toBe('https://polygon-rpc.com');
     expect(spec.txUrl('ab'.repeat(32))).toBe(`https://polygonscan.com/tx/${'ab'.repeat(32)}`);
   });
 
-  it('контракт USDT и RPC перебиваются ПО СЕТИ, а не одной общей переменной', () => {
-    const custom = chainSpec(
+  it('mainnet contract is pinned; RPC override remains network-specific', () => {
+    const mainnet = chainSpec(
       {
         PAY_CHAIN: 'polygon', PAY_NETWORK: 'mainnet',
-        PAY_EVM_CONTRACT_POL: '0x' + 'ab'.repeat(20),
+        PAY_USDC_CONTRACT_POL: '0x' + 'ab'.repeat(20),
         PAY_EVM_RPC_POL: 'https://polygon.my/rpc',
-        // Общая переменная относится к BNB: подменить ей Polygon нельзя.
-        PAY_EVM_CONTRACT: BSC_MAINNET.usdt,
+        // Legacy USDT variables and per-env mainnet overrides must not change the pinned token.
+        PAY_EVM_CONTRACT: BSC_MAINNET.usdc,
       } as never,
       flagsFor({ PAY_CHAIN: 'polygon', PAY_NETWORK: 'mainnet' }),
     );
-    expect(custom.contract).toBe(`0x${'ab'.repeat(20)}`);
-    expect(custom.apiBase).toBe('https://polygon.my/rpc');
+    expect(mainnet.contract).toBe(POL_USDC);
+    expect(mainnet.apiBase).toBe('https://polygon.my/rpc');
   });
 
-  it('тестнет Amoy: без своего контракта приём выключен', () => {
+  it('тестнет Amoy без своего контракта не принимает деньги; override задаётся по сети', () => {
     const testnet = chainSpec({ PAY_CHAIN: 'polygon' } as never, flagsFor({ PAY_CHAIN: 'polygon' }));
     expect(testnet.contract).toBe('');
     expect(testnet.chainId).toBe(80002);
     expect(testnet.confirmations).toBe(12);
-    expect(testnet.ready.reason).toBe('polygon_contract_missing');
+    expect(testnet.ready.reason).toBe('polygon_usdc_contract_missing');
+
+    const custom = '0x' + 'ab'.repeat(20);
+    const configured = chainSpec({
+      PAY_CHAIN: 'polygon', PAY_NETWORK: 'nile', PAY_USDC_CONTRACT_POL: custom,
+    } as never, flagsFor({ PAY_CHAIN: 'polygon', PAY_NETWORK: 'nile' }));
+    expect(configured.contract).toBe(custom);
+    expect(configured.ready.deposits).toBe(true);
   });
 });
 
@@ -86,7 +93,7 @@ describe('две EVM-сети в одном воркере', () => {
     expect(specs.map((s) => s.chain)).toEqual(['bsc', 'polygon']);
     expect(specs.map((s) => s.chainId)).toEqual([56, 137]);
     expect(specs.map((s) => s.decimals)).toEqual([18, 6]);
-    expect(specs.map((s) => s.contract)).toEqual([BSC_MAINNET.usdt.toLowerCase(), POL_USDT]);
+    expect(specs.map((s) => s.contract)).toEqual([BSC_MAINNET.usdc.toLowerCase(), POL_USDC]);
   });
 
   it('опечатка в имени сети останавливает деньги, а не «сканируем что умеем»', () => {
@@ -159,10 +166,10 @@ describe('сканер Polygon: чужие адреса и чужой курсо
 
   it('зачисление ищет владельца ТОЙ цепи, чей контракт сканировали', async () => {
     const db = await dbWithPolygon();
-    // 1 USDT в 6-значной шкале Polygon.
-    const log = transferLog(POL_USDT, microToChainValue(1_000_000, 'polygon'));
+    // 1 USDC в 6-значной шкале Polygon.
+    const log = transferLog(POL_USDC, microToChainValue(1_000_000, 'polygon'));
     const report = await scanEvmBlocks(db, {
-      rpc: fakeChain(200, [log]), contract: POL_USDT, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
+      rpc: fakeChain(200, [log]), contract: POL_USDC, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
     }, T0);
     expect(report.stored).toBe(1);
 
@@ -170,31 +177,35 @@ describe('сканер Polygon: чужие адреса и чужой курсо
     // зачислить его нельзя, и мы обязаны сказать «сирота», а не «игрок u1 богат».
     // Отдельная база: «сиротство» — состояние строки, его не «перепроверяют»
     // вторым проходом, иначе админ терял бы след того, кто и когда искал деньги.
-    const wrong = await applyEvmDeposits(db, POL_USDT, T0 + 1, 100, 'bsc');
-    expect(wrong).toMatchObject({ credited: 0, orphan: 1 });
+    const wrong = await applyEvmDeposits(db, POL_USDC, T0 + 1, 100, 'bsc');
+    expect(wrong).toMatchObject({ credited: 0, processed: 0 });
     expect(await payBalanceMicro(db, 'u1')).toBe(0);
 
     const db2 = await dbWithPolygon();
     await scanEvmBlocks(db2, {
-      rpc: fakeChain(200, [transferLog(POL_USDT, microToChainValue(1_000_000, 'polygon'))]),
-      contract: POL_USDT, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
+      rpc: fakeChain(200, [transferLog(POL_USDC, microToChainValue(1_000_000, 'polygon'))]),
+      contract: POL_USDC, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
     }, T0);
-    const right = await applyEvmDeposits(db2, POL_USDT, T0 + 2, 100, 'polygon');
+    const right = await applyEvmDeposits(db2, POL_USDC, T0 + 2, 100, 'polygon', 'mainnet');
     expect(right).toMatchObject({ credited: 1, orphan: 0 });
     expect(await payBalanceMicro(db2, 'u1')).toBe(1_000_000);
+    const metadata = await db2.prepare(
+      'SELECT chain, asset, network FROM pay_deposit_metadata WHERE txid = ? AND event_index = ?',
+    ).bind(TX('a'), 0).first<{ chain: string; asset: string; network: string }>();
+    expect(metadata).toEqual({ chain: 'polygon', asset: 'USDC', network: 'mainnet' });
   });
 
   it('курсоры сети непересекающи: высоты BNB и Polygon живут раздельно', async () => {
     const db = await dbWithPolygon();
     await scanEvmBlocks(db, {
-      rpc: fakeChain(200, []), contract: POL_USDT, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
+      rpc: fakeChain(200, []), contract: POL_USDC, chain: 'polygon', confirmations: 64, addresses: [PLAYER],
     }, T0);
     await scanEvmBlocks(db, {
-      rpc: fakeChain(900, []), contract: BSC_MAINNET.usdt.toLowerCase(), chain: 'bsc', confirmations: 15,
+      rpc: fakeChain(900, []), contract: BSC_MAINNET.usdc.toLowerCase(), chain: 'bsc', confirmations: 15,
       addresses: [PLAYER],
     }, T0);
-    expect(await readCursor(db, 'polygon', POL_USDT)).toBeGreaterThan(0);
-    expect(await readCursor(db, 'bsc', BSC_MAINNET.usdt.toLowerCase())).toBeGreaterThan(0);
+    expect(await readCursor(db, 'polygon', POL_USDC)).toBeGreaterThan(0);
+    expect(await readCursor(db, 'bsc', BSC_MAINNET.usdc.toLowerCase())).toBeGreaterThan(0);
     // Разные сети — разные строки; «один курсор на воркер» означал бы, что
     // вторая сеть никогда не догонит свою голову.
     const rows = await db.prepare('SELECT chain, height FROM pay_chain_cursor').all<{ chain: string; height: number }>();
@@ -240,24 +251,24 @@ describe('витрина с выбором сети', () => {
   it('список сетей описывает и готовность каждой', () => {
     const env = {
       PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_NETWORK: 'mainnet',
-      PAY_CHAIN: 'bsc', PAY_EVM_CHAINS: 'bnb,polygon', PAY_EVM_CONTRACT_POL: '0x' + 'cd'.repeat(20),
+      PAY_CHAIN: 'bsc', PAY_EVM_CHAINS: 'bnb,polygon',
     } as never;
     const list = payNetworks(env, flagsFor({
       PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_NETWORK: 'mainnet', PAY_CHAIN: 'bsc',
     }));
     expect(list.map((n) => n.chain)).toEqual(['bsc', 'polygon']);
-    expect(list[0]).toMatchObject({ label: 'BNB Smart Chain (BEP-20)', ready: true });
+    expect(list[0]).toMatchObject({ label: 'BNB Chain · Binance-Peg USDC (BEP-20)', ready: true });
     expect(list[1]).toMatchObject({ decimals: 6, confirmations: 64, ready: true });
     expect(list[1].explorer).toMatchObject({ name: 'PolygonScan' });
   });
 
   it('сеть без контракта показана, но неактивна: адрес мы по ней не даём', () => {
-    // Тестнет: там общего USDT нет, и контракт назван только для BNB. Именно так
+    // Тестнет: там общего тестового USDC нет, и контракт назван только для BNB. Именно так
     // выглядит раскатка Polygon до того, как поднят свой токен, — витрина обязана
     // показать сеть «не готова», а не выдавать адрес, по которому никто не смотрит.
     const env = {
       PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_CHAIN: 'bsc', PAY_EVM_CHAINS: 'bnb,polygon',
-      PAY_EVM_CONTRACT: '0x' + 'ee'.repeat(20),
+      PAY_USDC_CONTRACT_BNB: '0x' + 'ee'.repeat(20),
     } as never;
     const list = payNetworks(env, flagsFor({ PAYMENTS_ENABLED: 'on', DEPOSITS_ENABLED: 'on', PAY_CHAIN: 'bsc' }));
     expect(list[0]).toMatchObject({ chain: 'bsc', ready: true });

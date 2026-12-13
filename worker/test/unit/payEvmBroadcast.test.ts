@@ -11,8 +11,8 @@ import { keccak256 } from '../../src/pay/crypto/keccak';
 import { bytesToHex, hexToBytes } from '../../src/pay/crypto/hmac';
 import { signDigest } from '../../src/pay/crypto/secp256k1';
 import {
-  DEFAULT_MAX_GAS_PRICE_WEI, PAYOUT_GAS_LIMIT, BroadcastError, buildPayoutTx,
-  payoutGas, sendUsdtEvm,
+  DEFAULT_MAX_GAS_PRICE_WEI, PAYOUT_GAS_LIMIT, BroadcastError, broadcastPreparedEvm, buildPayoutTx,
+  payoutGas, prepareUsdtEvm, sendUsdtEvm,
 } from '../../src/pay/evm/broadcast';
 import { decodeSignedTx, parseTransferCalldata, signingHash, signingPayload, transferCalldata } from '../../src/pay/evm/tx';
 import { microToChainValue } from '../../src/pay/units';
@@ -197,6 +197,18 @@ describe('отправка USDT в BSC', () => {
       'bad_signature:bad_signature_length',
     );
     expect(sent.length).toBe(0);
+  });
+
+  it('перед RPC пересчитывает хеш сохранённых байтов и не отправляет испорченный intent', async () => {
+    const { rpc, sent } = fakeNode();
+    const prepared = await prepareUsdtEvm(rpc, fakeSigner(), {
+      owner: OWNER, recipient: RECIPIENT, amountMicro: AMOUNT, contract: USDT, chainId: 56,
+    });
+    const lastByte = prepared.raw.slice(-2);
+    const corrupted = { ...prepared, raw: `${prepared.raw.slice(0, -2)}${lastByte === '00' ? '01' : '00'}` };
+
+    await expectCode(() => broadcastPreparedEvm(rpc, corrupted), 'prepared_tx_hash_mismatch');
+    expect(sent).toHaveLength(0);
   });
 
   it('нода назвала чужой хеш — считаем это сбоем, а не успехом', async () => {

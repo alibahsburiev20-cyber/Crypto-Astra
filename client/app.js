@@ -1,5 +1,7 @@
 import { offlineSummary } from '/welcome.js';
 import { createBoxStage } from './box-stage.js';
+import { mountPayScreen, resetPayScreen } from './pay.js';
+import { renderPoolError, renderPoolLoading, renderPoolReport } from './pool.js';
 
 // Признак «JS работает»: без него CSS не прячет секции перед анимацией появления.
 document.documentElement.classList.add('js');
@@ -188,6 +190,17 @@ const errText = (code) => ERRORS[code] || 'Что-то пошло не так';
 let token = null;
 /** Купленное в Astra Pay: премиум и косметика. null — платежи выключены. */
 let account = null;
+let shopScreen = null;
+let shopMarkupRequest = null;
+let shopScreenError = '';
+let shopNeedsRefresh = true;
+let shopRefreshInFlight = false;
+let poolScreen = null;
+let poolMarkupRequest = null;
+let poolScreenError = '';
+let poolNeedsRefresh = true;
+let poolRefreshInFlight = false;
+let poolRequestVersion = 0;
 let mode = 'register';
 let view = 'bridge';
 // Какой раздел отрисован в #panel сейчас: нужно, чтобы отличать плановое
@@ -986,7 +999,7 @@ function profileCard() {
           }, `Рамка «${STYLE_NAME[id]}»`)))
         : null,
       el('div', { class: 'btn-row' },
-        el('a', { class: 'cta cta-small', href: '/pay.html' }, 'Магазин'),
+        el('button', { type: 'button', class: 'cta cta-small', onClick: () => setView('shop') }, 'Магазин'),
         el('button', { type: 'button', class: 'ghost', onClick: () => doExportData() }, 'Скачать мои данные')),
     ),
   );
@@ -2035,7 +2048,7 @@ function renderBonus() {
         premium
           ? el('p', { class: 'muted' }, `Astra Premium активен до ${new Date(premium.until || 0).toLocaleDateString('ru-RU')}. Значок и эксклюзивный корпус — в профиле.`)
           : el('p', { class: 'muted' }, 'Значок Premium, эксклюзивный корпус, +1 ячейка гаража и +2 попытки арены. Без влияния на экономику.'),
-        el('a', { class: 'cta cta-small', href: '/pay.html' }, premium ? 'Магазин' : 'Открыть магазин')),
+        el('button', { type: 'button', class: 'cta cta-small', onClick: () => setView('shop') }, premium ? 'Магазин' : 'Открыть магазин')),
       el('div', { class: 'block' },
         el('h3', {}, 'Как это работает'),
         el('ul', { class: 'bonus-rules' },
@@ -4207,6 +4220,161 @@ function renderFrozen() {
   content.insertBefore(banner, panel);
 }
 
+/**
+ * Astra Pay and Astra Pool keep standalone URLs for direct visits, but the game
+ * mounts their existing page content into #panel. Parsing the same-origin HTML
+ * as a detached document keeps the SPA screens in sync with those pages without
+ * an iframe or a second copy of the report/shop markup.
+ */
+async function embeddedMain(path, selector) {
+  const response = await fetch(path, { headers: { Accept: 'text/html' } });
+  if (!response.ok) throw new Error(`screen_http_${response.status}`);
+  const source = await response.text();
+  const page = new DOMParser().parseFromString(source, 'text/html');
+  const sourceMain = page.querySelector(selector);
+  if (!sourceMain) throw new Error('screen_markup_missing');
+  // The app already owns its page landmark; embed the existing screen as a div.
+  const main = page.createElement('div');
+  for (const attribute of Array.from(sourceMain.attributes)) {
+    main.setAttribute(attribute.name, attribute.value);
+  }
+  main.replaceChildren(...Array.from(sourceMain.childNodes));
+  sourceMain.replaceWith(main);
+  main.classList.add('game-embedded');
+  return { page, main };
+}
+
+function beginShopMarkupLoad() {
+  if (shopMarkupRequest || shopScreen || shopScreenError) return;
+  shopMarkupRequest = embeddedMain('/pay.html', 'main.pay')
+    .then(({ page, main }) => {
+      const langSwitch = page.querySelector('header .lang-switch');
+      if (langSwitch) {
+        const toolbar = page.createElement('div');
+        toolbar.className = 'pay-embedded-toolbar';
+        toolbar.append(langSwitch.cloneNode(true));
+        main.prepend(toolbar);
+      }
+      // The game is already authenticated here; the standalone page's sign-in
+      // link would leave the SPA, so it is omitted from the embedded wallet card.
+      main.querySelector('.pay-wallet > a[href="/"]')?.remove();
+      shopScreen = main;
+      shopScreenError = '';
+      shopMarkupRequest = null;
+      if (view === 'shop') render();
+    })
+    .catch(() => {
+      shopScreenError = 'Магазин не загрузился. Проверьте соединение и попробуйте ещё раз.';
+      shopMarkupRequest = null;
+      if (view === 'shop') render();
+    });
+}
+
+function renderShopScreen() {
+  if (shopScreen) return shopScreen;
+  beginShopMarkupLoad();
+  return el('div', { class: 'screen' },
+    el('div', { class: 'screen-title' }, el('h2', {}, 'Магазин')),
+    el('p', { class: shopScreenError ? 'error' : 'muted' }, shopScreenError || 'Загружаем Astra Pay…'),
+    shopScreenError
+      ? el('button', { type: 'button', class: 'ghost', onClick: () => { shopScreenError = ''; beginShopMarkupLoad(); render(); } }, 'Повторить')
+      : null,
+  );
+}
+
+function ensureShopScreen() {
+  if (view !== 'shop' || !shopScreen || !shopNeedsRefresh || shopRefreshInFlight) return;
+  shopNeedsRefresh = false;
+  shopRefreshInFlight = true;
+  mountPayScreen(shopScreen, {
+    autoAddress: false,
+    getToken: () => token,
+    api: async (path, options = {}) => {
+      const normalized = { ...options };
+      if (typeof normalized.body === 'string') {
+        try { normalized.body = JSON.parse(normalized.body); } catch { /* pass invalid JSON to the API as-is */ }
+      }
+      return authed(path, normalized);
+    },
+  }).catch(() => {
+    shopScreenError = 'Не удалось загрузить данные магазина. Обновите раздел позже.';
+  }).finally(() => {
+    shopRefreshInFlight = false;
+    if (view === 'shop' && shopNeedsRefresh) ensureShopScreen();
+  });
+}
+
+function beginPoolMarkupLoad() {
+  if (poolMarkupRequest || poolScreen || poolScreenError) return;
+  poolMarkupRequest = embeddedMain('/pool.html', 'main.pool')
+    .then(({ page, main }) => {
+      const refresh = page.createElement('button');
+      refresh.type = 'button';
+      refresh.className = 'ghost pool-refresh';
+      refresh.textContent = 'Обновить отчёт';
+      refresh.addEventListener('click', () => {
+        poolNeedsRefresh = true;
+        ensurePoolScreen();
+      });
+      main.querySelector('.pool-flags')?.append(refresh);
+
+      const returnLink = main.querySelector('.landing-cta a.cta');
+      if (returnLink) {
+        const back = page.createElement('button');
+        back.type = 'button';
+        back.className = returnLink.className;
+        back.textContent = 'В игру';
+        back.addEventListener('click', () => setView('bridge'));
+        returnLink.replaceWith(back);
+      }
+      poolScreen = main;
+      poolScreenError = '';
+      poolMarkupRequest = null;
+      renderPoolLoading(poolScreen);
+      if (view === 'pool') render();
+    })
+    .catch(() => {
+      poolScreenError = 'Astra Pool не загрузился. Проверьте соединение и попробуйте ещё раз.';
+      poolMarkupRequest = null;
+      if (view === 'pool') render();
+    });
+}
+
+function renderPoolScreen() {
+  if (poolScreen) return poolScreen;
+  beginPoolMarkupLoad();
+  return el('div', { class: 'screen' },
+    el('div', { class: 'screen-title' }, el('h2', {}, 'Astra Pool')),
+    el('p', { class: poolScreenError ? 'error' : 'muted' }, poolScreenError || 'Загружаем публичный отчёт…'),
+    poolScreenError
+      ? el('button', { type: 'button', class: 'ghost', onClick: () => { poolScreenError = ''; beginPoolMarkupLoad(); render(); } }, 'Повторить')
+      : null,
+  );
+}
+
+function ensurePoolScreen() {
+  if (view !== 'pool' || !poolScreen || !poolNeedsRefresh || poolRefreshInFlight) return;
+  poolNeedsRefresh = false;
+  poolRefreshInFlight = true;
+  const version = ++poolRequestVersion;
+  renderPoolLoading(poolScreen);
+  fetch('/pool.json', { headers: { Accept: 'application/json' } })
+    .then((response) => {
+      if (!response.ok) throw new Error(`pool_http_${response.status}`);
+      return response.json();
+    })
+    .then((report) => {
+      if (version === poolRequestVersion) renderPoolReport(poolScreen, report);
+    })
+    .catch(() => {
+      if (version === poolRequestVersion) renderPoolError(poolScreen);
+    })
+    .finally(() => {
+      if (version === poolRequestVersion) poolRefreshInFlight = false;
+      if (view === 'pool' && poolNeedsRefresh) ensurePoolScreen();
+    });
+}
+
 function render() {
   if (!state) return;
   const b = state.balances;
@@ -4232,7 +4400,7 @@ function render() {
   //
   // Возвращаем позицию только там, где игрок никуда не уходил (обновление,
   // ремонт, покупка). Переход в другой раздел — наверх, к его заголовку:
-  // оставлять игрока на 800 px внутри нового экрана — значит «скачут».   
+  // оставлять игрока на 800 px внутри нового экрана — значит «скачут».
   const sameView = renderedView === null || renderedView === view;
   const scrollKeep = sameView
     ? Math.round(window.scrollY || document.documentElement.scrollTop || 0)
@@ -4249,10 +4417,14 @@ function render() {
                     : view === 'boxes' ? renderBoxes()
                       : view === 'arena' ? renderArena()
                         : view === 'arcade' ? renderArcade()
+            : view === 'shop' ? renderShopScreen()
+            : view === 'pool' ? renderPoolScreen()
             : view === 'wallet' ? renderWallet()
             : view === 'ledger' ? renderLedger() : renderBridge();
   panel.replaceChildren(body);
   renderedView = view;
+  if (view === 'shop') ensureShopScreen();
+  if (view === 'pool') ensurePoolScreen();
   if (Math.abs(Math.round(window.scrollY || 0) - scrollKeep) > 1) {
     window.scrollTo(0, scrollKeep);
   }
@@ -4501,6 +4673,8 @@ function setView(v) {
   view = v;
   rememberView(v);
   note = '';
+  if (v === 'shop') shopNeedsRefresh = true;
+  if (v === 'pool') poolNeedsRefresh = true;
   if (v === 'bonus') loadPayAccount();
   if (v === 'boxes') loadBoxes();
   if (v === 'arena') { arenaResult = null; if (!arenaData) loadArena(); }
@@ -4540,6 +4714,8 @@ $('#logout').addEventListener('click', async () => {
   await request('/auth/logout', { method: 'POST' });
   token = null;
   state = null;
+  if (shopScreen) resetPayScreen(shopScreen);
+  shopNeedsRefresh = true;
   closeAuth();
 });
 for (const b of document.querySelectorAll('[data-open-auth]')) {
@@ -4554,8 +4730,6 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('#auth-overlay').hidden) closeAuth();
 });
 for (const b of document.querySelectorAll('[data-view]')) b.addEventListener('click', () => setView(b.dataset.view));
-// Кнопки, которые уводят на другую страницу (магазин), а не переключают раздел.
-for (const b of document.querySelectorAll('[data-nav]')) b.addEventListener('click', () => { location.href = b.dataset.nav; });
 for (const b of document.querySelectorAll('[data-soon]')) b.addEventListener('click', () => {
   const toast = document.createElement('div');
   toast.className = 'toast';
@@ -4566,13 +4740,29 @@ for (const b of document.querySelectorAll('[data-soon]')) b.addEventListener('cl
 
 // Раз в секунду обновляем только таймеры, а не весь DOM: иначе у пользователя
 // закрывался бы список планет, открытый в <select>.
+// Один перезапрос на каждый приключившийся рейс, а не опрос «раз в 5 секунд,
+// пока есть завершённый». Разница — ровно в том, сколько игроков мы тянем:
+// прежняя схема на 1 000 одновременных окон прилёта давала 12 000 запросов в
+// минуту к воркеру и столько же обращений к мирам игроков, то есть съедала
+// суточный лимит Cloudflare за несколько часов тихой игры. Счётчик попыток на
+// ключ — чтобы при отказе сети попытка была (три), а не бесконечный цикл.
+const arrivalAsks = new Map();
 setInterval(() => {
   clock += 1;
   if (state) updateTimers();
-  // Любое завершение — сигнал перезапросить /me: наград там сразу несколько,
-  // и «в пути» обязано перестать считаться, пока игрок смотрит на экран.
-  const arrived = activeExpeditions().some((a) => left(a.endsAt) === 0);
-  if (arrived && clock % 5 === 0) loadGame();
+  for (const a of activeExpeditions()) {
+    if (left(a.endsAt) !== 0) continue;
+    const key = `${a.id ?? a.planet}:${a.endsAt}`;
+    const asked = arrivalAsks.get(key) ?? 0;
+    if (asked >= 3) continue;
+    arrivalAsks.set(key, asked + 1);
+    loadGame().then(() => {
+      // Рейс ушёл из «в пути» — ключ больше не нужен; иначе Map растёт весь день.
+      if (!activeExpeditions().some((x) => `${x.id ?? x.planet}:${x.endsAt}` === key)) arrivalAsks.delete(key);
+    });
+    break;
+  }
+  if (arrivalAsks.size > 64) arrivalAsks.clear();
 }, 1000);
 
 (async () => {

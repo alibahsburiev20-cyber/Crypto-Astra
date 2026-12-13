@@ -3,18 +3,17 @@
 // Нужен, чтобы не перепутать `PAY_HOT_ADDRESS` при настройке Signer: адрес,
 // вписанный руками с чужого экрана, — типичная причина «выплаты уходят не туда».
 //
-// Печатает ОБЕ формы одного ключа. Это не «на выбор»: из одного и того же ключа
-// получаются адрес `T…` в TRON и адрес `0x…` в BNB Chain, и они не похожи друг на
-// друга. При переключении сети в `PAY_HOT_ADDRESS` обязан оказаться `0x`-адрес —
-// старый `T…` остаётся валидным адресом в EVM, просто это не наш кошелёк: USDT,
-// отправленный на него в BSC, мы не увидим.
+// Печатает обе формы одного ключа: адрес `T…` для TRON и адрес `0x…` для EVM
+// (одинаковый в BNB Chain и Polygon). При EVM-настройке `PAY_HOT_ADDRESS` должен
+// содержать `0x`-адрес. TRON-адрес не является заменой EVM-адресу; USDC-выплату
+// следует отправлять только по выбранной сети и её контракту.
 //
 // Запуск (ключ не попадает в историю команд, если читать из окружения или stdin):
 //   SIGNER_PRIVATE_KEY=<hex> npx tsx scripts/hot-address.ts
 //   npx tsx scripts/hot-address.ts --stdin < key.txt
 //   npx tsx scripts/hot-address.ts --check T...          # сверить с уже заданным
 //   npx tsx scripts/hot-address.ts --check 0xAbC...       # и так же для BSC
-//   npx tsx scripts/hot-address.ts --check <addr> --chain bsc   # сеть тоже сверяется
+//   npx tsx scripts/hot-address.ts --check <addr> --chain bsc   # EVM-формат сверяется
 //
 // Печатает только адреса и вердикт. Ключ не логируется и не сохраняется.
 
@@ -41,7 +40,7 @@ function readKey(): { key: string; source: string } {
   return { key: env, source: 'env' };
 }
 
-/** Что за сеть у вписанного адреса — по формату, потому что другого признака нет. */
+/** Формат различает TRON/EVM, но не отличает BNB Chain от Polygon. */
 export function chainOfAddress(address: string): 'tron' | 'bsc' | 'unknown' {
   const raw = String(address ?? '').trim();
   if (isEvmAddress(raw)) return 'bsc';
@@ -69,7 +68,7 @@ function main(): void {
   const matches = expected ? known.has(expected) : null;
   const chain = expected ? chainOfAddress(expected) : null;
 
-  // `--chain` — защита от самого дорогого опечаточного сценария: сети поменялись,
+  // `--chain` — защита от самого дорогого опечаточного сценария: TRON/EVM поменялись,
   // а в `PAY_HOT_ADDRESS` остался адрес прошлой цепи. Формально он «наш» (из того
   // же ключа), но в этой сети на нём ноль, и выплаты встали бы молча.
   const wantIndex = args.indexOf('--chain');
@@ -84,7 +83,7 @@ function main(): void {
     keySource: source,
     tron: addresses.tron,
     bsc: addresses.bsc.checksum,
-    // Как вписывать в `PAY_HOT_ADDRESS` при `PAY_CHAIN = "bsc"`: Worker сравнивает
+    // Как вписывать в `PAY_HOT_ADDRESS` для BNB Chain или Polygon: Worker сравнивает
     // адрес подписанта с этим значением, и обе формы (с чексуммой и в нижнем
     // регистре) проходят.
     bscLowercase: addresses.bsc.lower,

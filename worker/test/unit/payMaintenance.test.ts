@@ -117,11 +117,13 @@ describe('ротация pay_chain_events', () => {
     expect(res.cutoff).toBe(T0 - CHAIN_EVENTS_RETENTION_DAYS * 86_400_000);
     const { sql, bind } = captured[0]!;
     expect(sql).toContain('DELETE FROM pay_chain_events');
-    // Только `orphan` и «success, по которому журнал уже стоит»; свежие и
-    // незакрытые события остаются.
+    // Только `orphan` и завершённый `success`, для которого нашёлся ledger:
+    // EVM ключ теперь содержит chain, legacy TRON сохраняет старый ключ.
     expect(sql).toContain("e.status = 'orphan'");
-    expect(sql).toContain("e.status = 'success' AND l.id IS NOT NULL");
-    expect(sql).toContain('LEFT JOIN pay_ledger l ON l.idem_key');
+    expect(sql).toContain("e.status = 'success' AND (");
+    expect(sql).toContain("l.idem_key = 'dep:' || e.chain || ':' || e.txid || ':' || e.event_index");
+    expect(sql).toContain("e.chain = 'tron' AND EXISTS (");
+    expect(sql).toContain('pay_deposits d JOIN pay_ledger l');
     expect(bind[0]).toBe(T0 - CHAIN_EVENTS_RETENTION_DAYS * 86_400_000);
     expect(bind[1]).toBe(CHAIN_EVENTS_PRUNE_LIMIT);
   });

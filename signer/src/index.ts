@@ -22,7 +22,7 @@ import { evmAddressFromPrivateKey, toChecksumAddress } from '../../worker/src/pa
 import { TRANSFER_SELECTOR, parseTransferCalldata, signingHash, signingPayload } from '../../worker/src/pay/evm/tx';
 import { TxError } from '../../worker/src/pay/evm/tx';
 import { chainValueToMicro, microToChainValue, type PayChain } from '../../worker/src/pay/units';
-import { evmKeyByChainId } from '../../worker/src/pay/evm/config';
+import { evmKeyByChainId, evmNetwork } from '../../worker/src/pay/evm/config';
 
 export interface SignerEnv {
   /** Токен доступа. Обязателен: без него Worker отвечает 503. */
@@ -31,21 +31,16 @@ export interface SignerEnv {
   SIGNER_SEED?: string;
   /** Приватный ключ горячего кошелька (hex, 32 байта). Только для подписи выплат. */
   SIGNER_PRIVATE_KEY?: string;
-  /** Максимум на одну транзакцию в микро-USDT. По умолчанию 100 USDT. */
+  /** Максимум суммы: USD-credit micro (legacy TRON USDT / EVM USDC). По умолчанию 100 USD. */
   SIGNER_MAX_TX_MICRO?: string;
   /**
-   * Контракт USDT в EVM-сети. Единственный `to`, которому мы подписываем
-   * транзакцию: вызов любого другого контракта — это произвольный код от имени
-   * кошелька, а не перевод.
-   *
-   * Легаси-имя = BNB Chain. Для двух сетей — `SIGNER_EVM_CONTRACT_BNB` и
-   * `SIGNER_EVM_CONTRACT_POL`: «одна разрешённая переменная на две цепи» физически
-   * не описывает пару «сеть + контракт», а подписать polygon-перевод с контрактом
-   * BNB в теле — значит отправить деньги на несуществующий токен.
+   * Allowlist USDC-контракта для EVM-выплат. Старые SIGNER_EVM_CONTRACT*
+   * переменные не читаются, чтобы после смены актива Signer не подписывал USDT.
+   * Короткое имя относится только к BNB; Polygon всегда получает отдельный адрес.
    */
-  SIGNER_EVM_CONTRACT?: string;
-  SIGNER_EVM_CONTRACT_BNB?: string;
-  SIGNER_EVM_CONTRACT_POL?: string;
+  SIGNER_EVM_USDC_CONTRACT?: string;
+  SIGNER_EVM_USDC_CONTRACT_BNB?: string;
+  SIGNER_EVM_USDC_CONTRACT_POL?: string;
   /**
    * Какие chainId принимаем: «56», «56,137», «97,80002». По умолчанию 56 (mainnet).
    *
@@ -55,15 +50,49 @@ export interface SignerEnv {
   SIGNER_EVM_CHAIN_IDS?: string;
   /** Потолок газа на транзакцию, wei. Выше — отказ: сеть дороже перевода. */
   SIGNER_EVM_MAX_GAS_WEI?: string;
-  /** Потолок `gasLimit`. BEP-20 `transfer` стоит ~55k; миллион значит «в теле что-то не то». */
+  /** То же по сети: `SIGNER_EVM_MAX_GAS_WEI_BNB` / `_POL` (см. `gasCapWei`). */
+  SIGNER_EVM_MAX_GAS_WEI_BNB?: string;
+  SIGNER_EVM_MAX_GAS_WEI_POL?: string;
+  /** Потолок `gasLimit`. EVM `transfer` стоит около 55k; миллион значит «в теле что-то не то». */
   SIGNER_EVM_MAX_GAS_LIMIT?: string;
+  /**
+   * Сбор USDC с депозитных адресов (`/sign/evm/sweep`). По умолчанию выключен:
+   * подпись ключом игрока — это операция с чужими деньгами, и включать её
+   * обязан владелец отдельно от выплат.
+   */
+  SIGNER_SWEEP_ENABLED?: string;
+  /**
+   * Единственный разрешённый получатель сбора — горячий кошелёк. Кому увести
+   * деньги решает этот секрет, а не запрос: иначе скомпрометированный Worker
+   * выменивал бы подпись на перевод на любой адрес.
+   */
+  SIGNER_SWEEP_DESTINATION?: string;
+  /** Потолок одного EVM-сбора в USD-credit micro. По умолчанию 1000 USDC. */
+  SIGNER_SWEEP_MAX_MICRO?: string;
 }
 
 const MAX_INDEX = 1_000_000;
+/**
+ * Потолок газа на сбор. Столько же, сколько у выплаты (`PAYOUT_GAS_LIMIT`):
+ * сбор — тот же `transfer`. Отдельная константа здесь, а не импорт из Worker:
+ * Signer не должен подписывать чужой `gasLimit`, если на Worker его задумают
+ * поднять — счёт за газ платит игрок, с того же адреса, чей ключ подписывает.
+ */
+const SWEEP_GAS_LIMIT_CAP = 80_000n;
+/** Потолок EVM-сбора по умолчанию, USD-credit micro (1000 USDC). */
+const DEFAULT_SWEEP_MAX_MICRO = 1_000_000_000;
 const MAX_RAW_HEX = 8192;
 /** Значения в JSON приходят строками: BigInt в `JSON.stringify` не существует. */
 const DECIMAL_RE = /^\d{1,78}$/;
 const DEFAULT_MAX_GAS_WEI = 20_000_000_000n; // 20 gwei
+/**
+ * Потолок Polygon. `20 gwei` было верно, пока сеть была одна: USDC-перевод в
+ * Polygon стоит 30–100 gwei, и с общим лимитом каждая polygon-выплата падала бы
+ * `gas_price_too_high` — на стороне Signer, то есть «отказ подписи», что выглядит
+ * как сломанный Worker. Значение обязан держать тем же и Worker
+ * (`PAY_MAX_GAS_PRICE_WEI`): лимиты на одной стороне — это способ разойтись.
+ */
+const DEFAULT_MAX_GAS_WEI_POLYGON = 300_000_000_000n; // 300 gwei
 const DEFAULT_MAX_GAS_LIMIT = 200_000n;
 
 function json(data: unknown, status = 200): Response {
@@ -115,7 +144,7 @@ function pad64(hex: string): string {
  * Выдать адрес по индексу. Приватный ключ наружу не отдаётся никогда.
  *
  * Одна сеть — один путь деривации: `m/44'/195'/0'/0/i` для TRON и
- * `m/44'/60'/0'/0/i` для BNB Chain. Семя то же, индексы те же, ключи разные.
+ * `m/44'/60'/0'/0/i` для EVM (BNB Chain / Polygon). Семя то же, индексы те же, ключи разные.
  * Именно поэтому игроку можно показать оба адреса, не заводя второй кошелёк.
  */
 export async function handleAddress(request: Request, env: SignerEnv): Promise<Response> {
@@ -158,6 +187,18 @@ function decimal(value: unknown, field: string): bigint {
   return BigInt(text);
 }
 
+/**
+ * Потолок ставки газа для сети: `SIGNER_EVM_MAX_GAS_WEI_BNB` / `_POL`, с откатом
+ * на общий `SIGNER_EVM_MAX_GAS_WEI` и на дефолт цепи.
+ */
+function gasCapWei(env: SignerEnv, key: 'bnb' | 'polygon'): bigint {
+  const perChain = String(env[`SIGNER_EVM_MAX_GAS_WEI_${key === 'polygon' ? 'POL' : 'BNB'}`] ?? '').trim();
+  const shared = String(env.SIGNER_EVM_MAX_GAS_WEI ?? '').trim();
+  const text = perChain || shared;
+  if (!text) return key === 'polygon' ? DEFAULT_MAX_GAS_WEI_POLYGON : DEFAULT_MAX_GAS_WEI;
+  return decimal(text, 'gas_cap');
+}
+
 function chainIdAllowed(env: SignerEnv, chainId: bigint): boolean {
   const list = String(env.SIGNER_EVM_CHAIN_IDS ?? '56')
     .split(',').map((x) => x.trim()).filter((x) => x.length > 0);
@@ -166,26 +207,28 @@ function chainIdAllowed(env: SignerEnv, chainId: bigint): boolean {
 }
 
 /**
- * Разрешённый контракт USDT для сети.
- *
- * Сеть здесь не параметр запроса, а `chainId` самой транзакции: то есть «для
- * какой цепи подписывают» решает тело транзакции, а контракт ему отвечают свой.
- * Именно в таком порядке это невозможно подделать: попросить подписать вызов
- * чужого контракта, назвавшись другой сетью, не выйдет — пара проверяется сразу
- * по обоим значениям (`contract_mismatch`).
+ * Resolve the USDC contract from the transaction's authenticated chainId.
+ * Reviewed mainnet token identities are pinned in code, exactly like the
+ * worker's `evmUsdcContract`. Testnets require an explicit per-chain token so
+ * a missing test deployment cannot silently fall back to a mainnet contract.
  */
-function contractOf(env: SignerEnv, key: 'bnb' | 'polygon' = 'bnb'): string {
-  const perChain = String(env[`SIGNER_EVM_CONTRACT_${key === 'polygon' ? 'POL' : 'BNB'}`] ?? '').trim();
-  const legacy = String(env.SIGNER_EVM_CONTRACT ?? '').trim();
-  const raw = (perChain || (key === 'bnb' ? legacy : '')).toLowerCase();
+function contractOf(env: SignerEnv, key: 'bnb' | 'polygon', chainId: number): string {
+  const mainnet = evmNetwork(key, false);
+  if (chainId === mainnet.chainId) return mainnet.usdc.toLowerCase();
+
+  const testnet = evmNetwork(key, true);
+  if (chainId !== testnet.chainId) throw new Error('chain_unknown');
+  const perChain = String(env[`SIGNER_EVM_USDC_CONTRACT_${key === 'polygon' ? 'POL' : 'BNB'}`] ?? '').trim();
+  const sharedBnb = key === 'bnb' ? String(env.SIGNER_EVM_USDC_CONTRACT ?? '').trim() : '';
+  const raw = (perChain || sharedBnb).toLowerCase();
   if (!/^0x[0-9a-f]{40}$/.test(raw)) throw new Error('contract_missing');
   return raw;
 }
 
 /**
- * Тело запроса. `contract` здесь **не** принимается: контракт USDT берётся только
- * из `SIGNER_EVM_CONTRACT`. Иначе «разрешённый контракт» стал бы параметром
- * вызывающей стороны, а это ровно то, от чего Signer и нужен.
+ * Тело запроса. `contract` здесь **не** принимается: Signer сам определяет
+ * разрешённый USDC по `chainId` (mainnet allowlist в коде, testnet overrides в
+ * `SIGNER_EVM_USDC_CONTRACT_*`). Иначе разрешённый токен выбирала бы вызывающая сторона.
  */
 export interface SignEvmRequest {
   tx?: unknown;
@@ -201,7 +244,7 @@ export interface SignEvmRequest {
  * считает хеш сам и читает `data` как вызов `transfer(address,uint256)`.
  * Отсюда порядок проверок:
  *   1. поля транзакции собраны корректно и хеш совпадает с тем, что прислали;
- *   2. `to` — контракт USDT из переменных окружения, а не «что попросили»;
+ *   2. `to` — разрешённый USDC-контракт этой EVM-сети, а не «что попросили»;
  *   3. `value` = 0: мы переводим токен, а не нативную монету;
  *   4. газ и `chainId` в разрешённых пределах;
  *   5. адрес получателя и сумма внутри `data` совпадают с телом заявки;
@@ -229,20 +272,24 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
   let tx;
   let chainId = 0n;
   let contract = '';
-  // Шкала USDT по сети: 18 знаков в BNB, 6 в Polygon. Без неё проверка суммы
+  // Шкала USDC по сети: 18 знаков в BNB, 6 в Polygon. Без неё проверка суммы
   // превращается в «сумма в теле не совпадает» на живой Polygon — то есть выплата
   // встанет, а причина будет выглядеть как подделка.
   let chain: PayChain = 'bsc';
+  // Имя сети держим в ОТДЕЛЬНОЙ переменной: `key` в этом обработчике — приватный
+  // ключ, и `gasCapWei(env, key)` молча читал бы потолок из hex-ключа.
+  let chainKey: 'bnb' | 'polygon' = 'bnb';
   try {
     chainId = decimal(raw.chainId, 'chain_id');
     if (!chainIdAllowed(env, chainId)) return fail('chain_not_allowed', 400);
-    const key = evmKeyByChainId(Number(chainId));
+    const found = evmKeyByChainId(Number(chainId));
     // Число сети вне списка известных — отказ: мы не знаем ни контракта, ни
     // шкалы этой сети, а «попробуем наугад» для подписи ключом горячего кошелька
     // не бывает.
-    if (!key) return fail('chain_unknown', 400);
-    chain = key === 'polygon' ? 'polygon' : 'bsc';
-    contract = contractOf(env, key);
+    if (!found) return fail('chain_unknown', 400);
+    chainKey = found;
+    chain = found === 'polygon' ? 'polygon' : 'bsc';
+    contract = contractOf(env, found, Number(chainId));
   } catch {
     return fail('contract_misconfigured', 503);
   }
@@ -253,7 +300,7 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
     const maxPriorityFeePerGas = decimal(raw.maxPriorityFeePerGas, 'priority_fee');
     const maxFeePerGas = decimal(raw.maxFeePerGas, 'max_fee');
     const gasLimit = decimal(raw.gasLimit, 'gas_limit');
-    const cap = decimal(env.SIGNER_EVM_MAX_GAS_WEI ?? DEFAULT_MAX_GAS_WEI.toString(), 'gas_cap');
+    const cap = gasCapWei(env, chainKey);
     const limitCap = decimal(env.SIGNER_EVM_MAX_GAS_LIMIT ?? DEFAULT_MAX_GAS_LIMIT.toString(), 'gas_limit_cap');
     if (maxFeePerGas > cap) return fail('gas_price_too_high', 400);
     // Нижняя граница — не перестраховка: транзакция с нулевой ставкой или с газом
@@ -265,7 +312,7 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
     if (gasLimit > limitCap) return fail('gas_limit_too_high', 400);
     const to = String(raw.to ?? '').trim().toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(to)) return fail('bad_to', 400);
-    // Подписываем только вызов контракта USDT. Это единственная защита от
+    // Подписываем только вызов разрешённого USDC-контракта. Это защита от
     // «Worker попросил подписать approve() на всё, что лежит в кошельке».
     if (to !== contract) return fail('contract_mismatch', 400);
     if (decimal(raw.value ?? '0', 'value') !== 0n) return fail('value_not_zero', 400);
@@ -342,6 +389,157 @@ export async function handleSignEvm(request: Request, env: SignerEnv): Promise<R
   // значения могут разойтись молча.
   const from = toChecksumAddress(evmAddressFromPrivateKey(key)).toLowerCase();
   return json({ ok: true, hash: hash.slice(2), from, signature: signed.signature });
+}
+
+export interface SignEvmSweepRequest {
+  index?: unknown;
+  address?: unknown;
+  tx?: unknown;
+  signingHash?: unknown;
+  recipient?: unknown;
+  amountMicro?: unknown;
+}
+
+/**
+ * Подписать сбор USDC с депозитного EVM-адреса (ключ выводится из seed по индексу).
+ *
+ * Почему это отдельная ручка, а не параметр `/sign/evm`: у выплаты подписант —
+ * наш горячий кошелёк, и «кому» задаёт заявка игрока. У сбора подписант — чужой
+ * кошелёк (адрес игрока), и единственная защита от «Worker выманил подпись и увёл
+ * деньги игрока» в том, что получатель жёстко прописан в секрете Signer, а не
+ * приходит в запросе. Плюс отдельный тумблер: сбор выключен, пока владелец его не
+ * включил, даже если выплаты уже работают.
+ *
+ * Проверки — каждая своим кодом, потому что чинятся по-разному:
+ *   1. `SIGNER_SWEEP_ENABLED = on` и семя на месте;
+ *   2. индекс в диапазоне, адрес вывели мы, и он совпал с названным;
+ *   3. `to` — USDC-контракт сети из `chainId` тела (не из слова запроса);
+ *   4. тело — ровно `transfer(address,uint256)`, `value` = 0, газ в потолках;
+ *   5. хеш пересобран и совпал: подпись привязана к этим байтам, а не к описанию;
+ *   6. получатель внутри `data` = `SIGNER_SWEEP_DESTINATION`, а не «надеюсь, наш»;
+ *   7. сумма в `data` ровно та же в micro (шкала сети) и не больше потолка сбора.
+ */
+export async function handleSignEvmSweep(request: Request, env: SignerEnv): Promise<Response> {
+  const denied = authorized(request, env);
+  if (denied) return denied;
+  if (String(env.SIGNER_SWEEP_ENABLED ?? '').trim().toLowerCase() !== 'on') return fail('sweep_disabled', 503);
+
+  const seed = String(env.SIGNER_SEED ?? '').trim();
+  if (!/^[0-9a-fA-F]{64,}$/.test(seed)) return fail('seed_missing', 503);
+  const destination = String(env.SIGNER_SWEEP_DESTINATION ?? '').trim().toLowerCase();
+  if (!/^0x[0-9a-f]{40}$/.test(destination)) return fail('sweep_destination_missing', 503);
+
+  let body: SignEvmSweepRequest;
+  try {
+    body = await request.json() as SignEvmSweepRequest;
+  } catch {
+    return fail('bad_json', 400);
+  }
+
+  const index = Number(body.index);
+  if (!Number.isInteger(index) || index < 0 || index >= MAX_INDEX) return fail('bad_index', 400);
+
+  const raw = body.tx as Record<string, unknown> | undefined;
+  if (!raw || typeof raw !== 'object') return fail('bad_tx', 400);
+
+  let chainId = 0n;
+  let chain: PayChain = 'bsc';
+  let chainKey: 'bnb' | 'polygon' = 'bnb';
+  let contract = '';
+  try {
+    chainId = decimal(raw.chainId, 'chain_id');
+    if (!chainIdAllowed(env, chainId)) return fail('chain_not_allowed', 400);
+    const found = evmKeyByChainId(Number(chainId));
+    if (!found) return fail('chain_unknown', 400);
+    chainKey = found;
+    chain = found === 'polygon' ? 'polygon' : 'bsc';
+    contract = contractOf(env, found, Number(chainId));
+  } catch {
+    return fail('contract_misconfigured', 503);
+  }
+
+  let tx;
+  try {
+    const nonce = decimal(raw.nonce, 'nonce');
+    if (nonce > 0xffffffffn) return fail('bad_nonce', 400);
+    const maxPriorityFeePerGas = decimal(raw.maxPriorityFeePerGas, 'priority_fee');
+    const maxFeePerGas = decimal(raw.maxFeePerGas, 'max_fee');
+    const gasLimit = decimal(raw.gasLimit, 'gas_limit');
+    const cap = gasCapWei(env, chainKey);
+    const limitCap = decimal(env.SIGNER_EVM_MAX_GAS_LIMIT ?? DEFAULT_MAX_GAS_LIMIT.toString(), 'gas_limit_cap');
+    // Ноль — не «бесплатно», а «нода врёт»: в сети с нулевой ставкой транзакция
+    // не включится, а адрес уже потратил nonce и сбор застрянет в `broadcasting`.
+    if (maxFeePerGas <= 0n) return fail('gas_price_too_low', 400);
+    if (maxFeePerGas > cap) return fail('gas_price_too_high', 400);
+    if (maxPriorityFeePerGas > maxFeePerGas) return fail('priority_above_max_fee', 400);
+    if (gasLimit < 21_000n || gasLimit > limitCap || gasLimit > SWEEP_GAS_LIMIT_CAP) return fail('bad_gas_limit', 400);
+    const to = String(raw.to ?? '').trim().toLowerCase();
+    if (!/^0x[0-9a-f]{40}$/.test(to)) return fail('bad_to', 400);
+    if (to !== contract) return fail('contract_mismatch', 400);
+    if (decimal(raw.value ?? '0', 'value') !== 0n) return fail('value_not_zero', 400);
+    const data = String(raw.data ?? '');
+    if (!/^0x[0-9a-fA-F]*$/.test(data)) return fail('bad_data', 400);
+    tx = {
+      chainId: Number(chainId), nonce: Number(nonce), maxPriorityFeePerGas, maxFeePerGas,
+      gasLimit, to, value: 0n, data: data.toLowerCase(),
+    };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : 'bad_tx';
+    return fail(message.startsWith('bad_') ? message : 'bad_tx', 400);
+  }
+
+  if (tx.data.slice(2, 10) !== TRANSFER_SELECTOR) return fail('not_a_transfer_call', 400);
+  let parsed: { to: string; amountRaw: bigint };
+  try {
+    parsed = parseTransferCalldata(tx.data);
+  } catch {
+    return fail('not_a_transfer_call', 400);
+  }
+
+  const hash = signingHash(tx);
+  const claimed = String(body.signingHash ?? '').trim().toLowerCase().replace(/^0x/, '');
+  if (claimed && claimed !== hash.slice(2)) return fail('hash_mismatch', 400);
+
+  // Получатель решает всё: это единственное, что отличает «собрали в наш
+  // кошелёк» от «увели деньги игрока». Поэтому сверяем с секретом и обязательно
+  // с тем, что лежит внутри `data`, — описанию запроса мы не верим.
+  let recipient: string;
+  try {
+    recipient = toChecksumAddress(String(body.recipient ?? '')).toLowerCase();
+  } catch {
+    return fail('bad_recipient', 400);
+  }
+  if (parsed.to.toLowerCase() !== recipient) return fail('recipient_mismatch', 400);
+  if (recipient !== destination) return fail('destination_not_allowed', 400);
+
+  const amountMicro = Number(body.amountMicro);
+  if (!Number.isSafeInteger(amountMicro) || amountMicro <= 0) return fail('bad_amount', 400);
+  if (parsed.amountRaw !== microToChainValue(amountMicro, chain)) return fail('amount_mismatch', 400);
+  if (chainValueToMicro(parsed.amountRaw.toString(), chain) !== amountMicro) return fail('amount_not_exact', 400);
+  const maxMicro = Number(env.SIGNER_SWEEP_MAX_MICRO ?? DEFAULT_SWEEP_MAX_MICRO);
+  if (!Number.isFinite(maxMicro) || maxMicro <= 0) return fail('limit_misconfigured', 503);
+  if (amountMicro > maxMicro) return fail('above_sweep_limit', 400);
+
+  let derived: { privateKey: string; address: string };
+  try {
+    derived = await deriveEvmKey(seed, index);
+  } catch (e) {
+    return fail(`derive_failed:${e instanceof Error ? e.message : 'unknown'}`, 500);
+  }
+  const from = evmAddressFromPrivateKey(derived.privateKey).toLowerCase();
+  // Адрес обязан быть назван: сверка «индекс ↔ адрес» не даёт перепутать игрока
+  // и увести деньги с соседнего адреса того же семени.
+  const claimedAddress = String(body.address ?? '').trim().toLowerCase();
+  if (claimedAddress && claimedAddress !== from) return fail('address_mismatch', 400);
+  if (from === destination) return fail('source_is_destination', 400);
+
+  const signed = signDigest(keccak256(signingPayload(tx)), derived.privateKey);
+  // Журнал: сеть, nonce, индекс, кому, сколько. Ни семян, ни ключей, ни тел.
+  console.log('signer.sign.evm.sweep', JSON.stringify({
+    hash: hash.slice(2), chainId: tx.chainId, nonce: tx.nonce, index, from, to: recipient,
+    amountMicro, recovery: signed.recovery,
+  }));
+  return json({ ok: true, hash: hash.slice(2), from, index, signature: signed.signature });
 }
 
 export interface SignRequest {
@@ -429,6 +627,7 @@ export default {
     if (request.method === 'POST' && url.pathname === '/address') return handleAddress(request, env);
     if (request.method === 'POST' && url.pathname === '/sign') return handleSign(request, env);
     if (request.method === 'POST' && url.pathname === '/sign/evm') return handleSignEvm(request, env);
+    if (request.method === 'POST' && url.pathname === '/sign/evm/sweep') return handleSignEvmSweep(request, env);
     return fail('not_found', 404);
   },
 };

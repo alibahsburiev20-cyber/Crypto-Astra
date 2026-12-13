@@ -25,16 +25,18 @@ const stripModule = (text: string): string => text
 
 function boot(handler: Handler, savedLang?: string) {
   const calls: string[] = [];
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
   const dom = new JSDOM(html, {
     url: 'https://play.example/pay.html',
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   });
   const { window } = dom;
-  window.fetch = (async (input: RequestInfo | URL) => {
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
-    const { status, body, text, bytes } = handler(url);
+    requests.push({ url, init });
+    const { status, body, text, bytes } = handler(url, init);
     return {
       status,
       ok: status >= 200 && status < 300,
@@ -46,7 +48,7 @@ function boot(handler: Handler, savedLang?: string) {
   }) as typeof window.fetch;
   if (savedLang) window.localStorage.setItem('astra:lang', savedLang);
   window.eval(`${stripModule(i18n)}\n${stripModule(script)}`);
-  return { dom, window, calls };
+  return { dom, window, calls, requests };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 30));
@@ -65,9 +67,10 @@ describe('pay.html в браузерном DOM', () => {
         return {
           status: 200,
           body: {
-            ok: true, address: 'TXyz111111111111111111111111111111111', index: 7,
-            created: true, network: 'mainnet', asset: 'USDT',
-            contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t',
+            ok: true, address: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf', index: 7,
+            created: true, network: 'mainnet', chain: 'bsc', networkLabel: 'BNB Chain · Binance-Peg USDC (BEP-20)',
+            asset: 'USDC', contract: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18, confirmations: 15,
+            explorer: { name: 'BscScan', addressUrl: 'https://bscscan.com/address/0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
           },
         };
       }
@@ -76,9 +79,9 @@ describe('pay.html в браузерном DOM', () => {
     });
     await tick();
     const address = window.document.querySelector('[data-pay="address"]')?.textContent ?? '';
-    expect(address).toBe('TXyz111111111111111111111111111111111');
+    expect(address).toBe('0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf');
     expect(window.document.querySelector('[data-pay="copy-btn"]')?.hasAttribute('hidden')).toBe(false);
-    expect(window.document.querySelector('[data-pay="deposit-note"]')?.textContent).toContain('USDT');
+    expect(window.document.querySelector('[data-pay="deposit-note"]')?.textContent).toContain('USDC');
     // Адрес запрашивается один раз при загрузке страницы.
     expect(calls.filter((u) => u.endsWith('/pay/address.json'))).toHaveLength(1);
   });
@@ -92,8 +95,8 @@ describe('pay.html в браузерном DOM', () => {
           status: 200,
           body: {
             ok: true, address: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf', index: 1, created: true,
-            network: 'mainnet', chain: 'bsc', networkLabel: 'BNB Smart Chain (BEP-20)', asset: 'USDT',
-            contract: '0x55d398326f99059ff775485246999027b3197955', decimals: 18, confirmations: 15,
+            network: 'mainnet', chain: 'bsc', networkLabel: 'BNB Chain · Binance-Peg USDC (BEP-20)', asset: 'USDC',
+            contract: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d', decimals: 18, confirmations: 15,
             explorer: { name: 'BscScan', addressUrl: 'https://bscscan.com/address/0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' },
           },
         };
@@ -124,8 +127,8 @@ describe('pay.html в браузерном DOM', () => {
     const POL_ADDR = '0x' + 'a'.repeat(39) + '1';
     const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     const networks = [
-      { chain: 'bsc', label: 'BNB Smart Chain (BEP-20)', ready: true },
-      { chain: 'polygon', label: 'Polygon PoS (USDT0)', ready: true },
+      { chain: 'bsc', label: 'BNB Chain · Binance-Peg USDC (BEP-20)', ready: true },
+      { chain: 'polygon', label: 'Polygon PoS · native USDC', ready: true },
     ];
     const { window, calls } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
@@ -150,6 +153,13 @@ describe('pay.html в браузерном DOM', () => {
     await tick();
     const buttons = [...window.document.querySelectorAll('[data-pay="chains"] button')];
     expect(buttons.map((b) => b.dataset.chain)).toEqual(['bsc', 'polygon']);
+    expect(buttons[0]?.querySelector('img')?.getAttribute('src')).toBe('/icons/networks/bnb.png');
+    expect(buttons[1]?.querySelector('img')?.getAttribute('src')).toBe('/icons/networks/polygon.png');
+    const method = window.document.querySelector('[data-pay="method"]')!;
+    expect(method.hasAttribute('hidden')).toBe(false);
+    expect(method.querySelector('[data-pay="asset"]')?.textContent).toBe('USDC');
+    expect([...method.querySelectorAll('img')].map((img) => img.getAttribute('src')))
+      .toContain('/icons/networks/bnb.png');
     // Адрес без выбора игрока — активной сетью сервера, и это BNB.
     expect(window.document.querySelector('[data-pay="address"]')?.textContent).toBe(BNB_ADDR);
     const polygon = buttons.find((b) => b.dataset.chain === 'polygon')!;
@@ -166,8 +176,8 @@ describe('pay.html в браузерном DOM', () => {
 
   it('неготовая сеть показана, но не нажимается', async () => {
     const networks = [
-      { chain: 'bsc', label: 'BNB Smart Chain (BEP-20)', ready: true },
-      { chain: 'polygon', label: 'Polygon PoS (USDT0)', ready: false },
+      { chain: 'bsc', label: 'BNB Chain · Binance-Peg USDC (BEP-20)', ready: true },
+      { chain: 'polygon', label: 'Polygon PoS · native USDC', ready: false },
     ];
     const { window } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
@@ -192,7 +202,7 @@ describe('pay.html в браузерном DOM', () => {
     const { window } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
       if (url.endsWith('/pay/products.json')) {
-        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'off', products: [], chain: 'bsc', networkLabel: 'BNB Smart Chain (BEP-20)', networks: [{ chain: 'bsc', label: 'BNB Smart Chain (BEP-20)', ready: true }] } };
+        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'off', products: [], chain: 'bsc', networkLabel: 'BNB Chain · Binance-Peg USDC (BEP-20)', networks: [{ chain: 'bsc', label: 'BNB Chain · Binance-Peg USDC (BEP-20)', ready: true }] } };
       }
       if (url.endsWith('/pay/address.json')) return { status: 503, body: { error: 'signer_not_configured' } };
       if (url.endsWith('/pay/account.json')) return { status: 200, body: { ok: true, balanceMicro: 0, history: [], entitlements: [] } };
@@ -207,14 +217,14 @@ describe('pay.html в браузерном DOM', () => {
     const { window } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
       if (url.endsWith('/pay/address.json')) {
-        return { status: 200, body: { ok: true, address: 'TXyz1', decimals: 6, explorer: { name: 'Tronscan', addressUrl: 'https://tronscan.org/#/address/TXyz1' } } };
+        return { status: 200, body: { ok: true, address: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf', chain: 'bsc', asset: 'USDC', decimals: 18, explorer: { name: 'BscScan', addressUrl: 'https://bscscan.com/address/0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf' } } };
       }
       if (url.endsWith('/pay/qr')) return { status: 500, body: { error: 'boom' }, text: '' };
       if (url.endsWith('/pay/account.json')) return { status: 200, body: { ok: true, balanceMicro: 0, history: [], entitlements: [] } };
       return { status: 404, body: { error: 'not_found' } };
     }, 'ru');
     await tick();
-    expect(window.document.querySelector('[data-pay="address"]')?.textContent).toBe('TXyz1');
+    expect(window.document.querySelector('[data-pay="address"]')?.textContent).toBe('0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf');
     expect(window.document.querySelector('[data-pay="qr-box"]')?.hasAttribute('hidden')).toBe(true);
     // Ссылка на эксплорер — не часть картинки: она остаётся.
     expect(window.document.querySelector('[data-pay="explorer"]')?.hasAttribute('hidden')).toBe(false);
@@ -231,7 +241,7 @@ describe('pay.html в браузерном DOM', () => {
             ok: true, balanceMicro: 1000000, balance: '1.000000', purchasesEnabled: true,
             entitlements: [],
             history: [
-              { delta: 1000000, reason: 'deposit', ref: `dep:${txid}:0`, amount: '1.000000', createdAt: 1, txUrl: `https://tronscan.org/#/transaction/${txid}` },
+              { delta: 1000000, reason: 'deposit', ref: `dep:bsc:${txid}:0`, amount: '1.000000', createdAt: 1, chain: 'bsc', asset: 'USDC', network: 'mainnet', txUrl: `https://bscscan.com/tx/${txid}` },
               { delta: -5000000, reason: 'purchase', ref: 'buy:1', amount: '-5.000000', createdAt: 2 },
             ],
           },
@@ -242,7 +252,7 @@ describe('pay.html в браузерном DOM', () => {
     await tick();
     const links = Array.from(window.document.querySelectorAll('[data-pay="history"] a'));
     expect(links).toHaveLength(1);
-    expect(links[0]!.getAttribute('href')).toBe(`https://tronscan.org/#/transaction/${txid}`);
+    expect(links[0]!.getAttribute('href')).toBe(`https://bscscan.com/tx/${txid}`);
     expect(links[0]!.textContent).toBe('перевод');
   });
 
@@ -254,8 +264,8 @@ describe('pay.html в браузерном DOM', () => {
           status: 200,
           body: {
             ok: true, address: '0x2222222222222222222222222222222222222222', index: 3,
-            created: true, network: 'mainnet', chain: 'bsc', networkLabel: 'BNB Smart Chain (BEP-20)',
-            asset: 'USDT', contract: '0x55d398326f99059ff775485246999027b3197955',
+            created: true, network: 'mainnet', chain: 'bsc', networkLabel: 'BNB Chain · Binance-Peg USDC (BEP-20)',
+            asset: 'USDC', contract: '0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d',
             decimals: 18, confirmations: 15,
           },
         };
@@ -266,23 +276,23 @@ describe('pay.html в браузерном DOM', () => {
     await tick();
     const note = window.document.querySelector('[data-pay="deposit-note"]')?.textContent ?? '';
     // Название сети — с сервера: статичный текст «TRC-20» пережил бы переезд и соврал.
-    expect(note).toContain('BNB Smart Chain');
+    expect(note).toContain('BNB Chain');
     // И предупреждение про округление появляется только там, где знаки > 6.
     expect(note).toContain('целое число');
     expect(window.document.querySelector('[data-pay="address"]')?.textContent)
       .toBe('0x2222222222222222222222222222222222222222');
   });
 
-  it('на TRON про округление молчим: там хвост не теряется', async () => {
+  it('Polygon USDC: при 6 decimals предупреждение об округлении не нужно', async () => {
     const { window } = boot((url) => {
       if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
       if (url.endsWith('/pay/address.json')) {
         return {
           status: 200,
           body: {
-            ok: true, address: 'TXyz111111111111111111111111111111111', index: 1, created: true,
-            network: 'mainnet', chain: 'tron', networkLabel: 'TRON (TRC-20)', asset: 'USDT',
-            contract: 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t', decimals: 6, confirmations: 20,
+            ok: true, address: '0x2222222222222222222222222222222222222222', index: 1, created: true,
+            network: 'mainnet', chain: 'polygon', networkLabel: 'Polygon PoS · native USDC', asset: 'USDC',
+            contract: '0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359', decimals: 6, confirmations: 64,
           },
         };
       }
@@ -291,7 +301,7 @@ describe('pay.html в браузерном DOM', () => {
     }, 'ru');
     await tick();
     const note = window.document.querySelector('[data-pay="deposit-note"]')?.textContent ?? '';
-    expect(note).toContain('TRON (TRC-20)');
+    expect(note).toContain('Polygon PoS · native USDC');
     expect(note).not.toContain('дробная часть');
   });
 
@@ -302,6 +312,130 @@ describe('pay.html в браузерном DOM', () => {
     expect(window.document.querySelector('[data-i18n="deposit.title"]')?.textContent).toBe('Guthaben aufladen');
     expect(window.document.querySelector('[data-lang="de"]')?.getAttribute('aria-pressed')).toBe('true');
     expect(window.document.querySelector('[data-lang="ru"]')?.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('testnet без USDC-контракта показывает понятную причину вместо сырого кода', async () => {
+    const { window } = boot((url) => {
+      if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
+      if (url.endsWith('/pay/products.json')) {
+        return {
+          status: 200,
+          body: {
+            ok: true, purchasesEnabled: false, wallets: 'ready', products: [], chain: 'polygon',
+            networkLabel: 'Polygon Amoy (chainId 80002; test USDC)',
+            networks: [{ chain: 'polygon', label: 'Polygon Amoy (chainId 80002; test USDC)', asset: 'USDC', ready: false }],
+          },
+        };
+      }
+      if (url.endsWith('/pay/address.json')) return { status: 503, body: { error: 'polygon_usdc_contract_missing' } };
+      return { status: 404, body: { error: 'not_found' } };
+    }, 'ru');
+    await tick();
+    const note = window.document.querySelector('[data-pay="deposit-note"]')?.textContent ?? '';
+    expect(note).toContain('Для Polygon');
+    expect(note).toContain('не задан тестовый контракт USDC');
+    expect(note).not.toContain('polygon_usdc_contract_missing');
+  });
+
+  it('вывод показывает ответ API и не отправляет заявку при выключенном флаге', async () => {
+    const network = { chain: 'bsc', label: 'BNB Chain · USDC', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 };
+    const { window, calls } = boot((url) => {
+      if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
+      if (url.endsWith('/pay/products.json')) {
+        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'ready', products: [], chain: 'bsc', networks: [network] } };
+      }
+      if (url.endsWith('/pay/status.json')) {
+        return { status: 200, body: { ok: true, chain: 'bsc', flags: { payments: true, deposits: false, purchases: false, payouts: false }, networks: [network] } };
+      }
+      if (url.endsWith('/pay/account.json')) {
+        return { status: 200, body: { ok: true, balanceMicro: 12_000_000, balance: '12.000000', history: [], entitlements: [] } };
+      }
+      if (url.endsWith('/pay/withdrawals')) {
+        return {
+          status: 200,
+          body: {
+            ok: true, asset: 'USD', withdrawalAsset: 'USDC', balanceMicro: 12_000_000,
+            payoutsEnabled: false, stopped: false, minAmountMicro: 1_000_000,
+            maxAmountMicro: 5_000_000_000, dailyLimitMicro: 20_000_000_000,
+            withdrawalNetworks: [network], items: [],
+          },
+        };
+      }
+      return { status: 404, body: { error: 'not_found' } };
+    }, 'ru');
+    await tick();
+
+    expect(calls.some((url) => url.endsWith('/pay/withdrawals'))).toBe(true);
+    expect(window.document.querySelector('[data-pay="withdraw-status"]')?.textContent).toContain('Заявки на вывод сейчас выключены');
+    expect((window.document.querySelector('[data-pay="withdraw-submit"]') as HTMLButtonElement).disabled).toBe(true);
+    expect((window.document.querySelector('[data-pay="withdraw-balance"]')?.textContent || '')).toContain('12,00 USD');
+
+    const form = window.document.querySelector('[data-pay="withdraw-form"]')!;
+    form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+    expect(calls.some((url) => url.endsWith('/pay/withdraw'))).toBe(false);
+  });
+
+  it('отправляет валидную заявку с выбранной сетью, суммой в micro-USD и ключом повтора', async () => {
+    const networks = [
+      { chain: 'bsc', label: 'BNB Chain', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 },
+      { chain: 'polygon', label: 'Polygon PoS', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 },
+    ];
+    const address = `0x${'a'.repeat(40)}`;
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    let created = false;
+    const { window } = boot((url, init) => {
+      requests.push({ url, init });
+      if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
+      if (url.endsWith('/pay/products.json')) {
+        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'ready', products: [], chain: 'bsc', networks } };
+      }
+      if (url.endsWith('/pay/status.json')) {
+        return { status: 200, body: { ok: true, chain: 'bsc', flags: { payments: true, deposits: false, purchases: false, payouts: true }, networks } };
+      }
+      if (url.endsWith('/pay/account.json')) {
+        return { status: 200, body: { ok: true, balanceMicro: 50_000_000, balance: '50.000000', history: [], entitlements: [] } };
+      }
+      if (url.endsWith('/pay/withdrawals')) {
+        return {
+          status: 200,
+          body: {
+            ok: true, asset: 'USD', withdrawalAsset: 'USDC', balanceMicro: 50_000_000,
+            payoutsEnabled: true, stopped: false, minAmountMicro: 1_000_000,
+            maxAmountMicro: 5_000_000_000, dailyLimitMicro: 20_000_000_000,
+            withdrawalNetworks: networks,
+            items: created ? [{ id: 'wd_test', address, chain: 'polygon', amount: '12.500000', amountMicro: 12_500_000, status: 'requested', createdAt: Date.now(), txid: null }] : [],
+          },
+        };
+      }
+      if (url.endsWith('/pay/withdraw')) {
+        created = true;
+        return {
+          status: 201,
+          body: { ok: true, withdrawal: { id: 'wd_test', status: 'requested', amount_micro: 12_500_000 }, amount: '12.500000', chain: 'polygon', duplicated: false },
+        };
+      }
+      return { status: 404, body: { error: 'not_found' } };
+    }, 'ru');
+    await tick();
+
+    const chain = window.document.querySelector('[data-pay="withdraw-chain"]') as HTMLSelectElement;
+    chain.value = 'polygon';
+    chain.dispatchEvent(new window.Event('change', { bubbles: true }));
+    (window.document.querySelector('[data-pay="withdraw-address"]') as HTMLInputElement).value = address;
+    (window.document.querySelector('[data-pay="withdraw-amount"]') as HTMLInputElement).value = '12,50';
+    window.document.querySelector('[data-pay="withdraw-form"]')!
+      .dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+
+    const post = requests.find((request) => request.url.endsWith('/pay/withdraw') && request.init?.method === 'POST');
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ chain: 'polygon', address, amountMicro: 12_500_000 });
+    const headers = post?.init?.headers as Record<string, string>;
+    expect(headers['Idempotency-Key']).toMatch(/^[A-Za-z0-9._:-]{8,64}$/);
+    expect(window.document.querySelector('[data-pay="withdraw-message"]')?.textContent).toContain('Заявка wd_test создана');
+    expect(window.document.querySelector('[data-pay="withdrawal-history"]')?.textContent).toContain('На рассмотрении');
+    expect(window.document.querySelector('[data-pay="withdrawal-history"]')?.textContent).toContain('Polygon PoS');
   });
 
   it('503 signer_not_configured объясняет причину человеческим языком', async () => {

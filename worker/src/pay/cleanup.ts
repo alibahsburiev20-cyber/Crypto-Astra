@@ -51,9 +51,20 @@ export async function pruneChainEvents(
   const res = await db.prepare(
     `DELETE FROM pay_chain_events WHERE rowid IN (
        SELECT e.rowid FROM pay_chain_events e
-       LEFT JOIN pay_ledger l ON l.idem_key = 'dep:' || e.txid || ':' || e.event_index
        WHERE e.created_at < ?
-         AND (e.status = 'orphan' OR (e.status = 'success' AND l.id IS NOT NULL))
+         AND (e.status = 'orphan' OR (e.status = 'success' AND (
+           EXISTS (SELECT 1 FROM pay_ledger l
+                    WHERE l.idem_key = 'dep:' || e.chain || ':' || e.txid || ':' || e.event_index)
+           OR (e.chain = 'tron' AND EXISTS (
+                 SELECT 1 FROM pay_ledger l
+                  WHERE l.idem_key = 'dep:' || e.txid || ':' || e.event_index))
+           OR EXISTS (SELECT 1 FROM pay_deposits d JOIN pay_ledger l
+                        ON l.idem_key = 'dep:' || e.txid || ':' || e.event_index
+                       AND l.user_id = d.user_id
+                       AND l.created_at = d.created_at
+                       WHERE d.chain = e.chain AND d.txid = e.txid
+                         AND d.event_index = e.event_index)
+         )))
        ORDER BY e.rowid
        LIMIT ?)`,
   ).bind(cutoff, limit).run();

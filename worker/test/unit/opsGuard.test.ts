@@ -6,7 +6,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { Env } from '../../src/env';
 import { withBudget, MODE_HEADER } from '../../src/ops/guard';
-import { ensureOpsSchema, resetCounterForTests, resetOpsSchemaForTests, utcDay } from '../../src/ops/budget';
+import {
+  ensureOpsSchema, peekBudget, resetCounterForTests, resetOpsSchemaForTests, utcDay,
+} from '../../src/ops/budget';
 import { makeD1 } from '../helpers/d1';
 
 const NOW = Date.UTC(2026, 10, 17, 12, 0, 0);
@@ -50,6 +52,35 @@ describe('обычная работа', () => {
     expect(ran).toBe(true);
     expect(res.status).toBe(200);
     expect(res.headers.get(MODE_HEADER)).toBe('full');
+  });
+
+  it('пачка платит за запрос ОДИН раз: действия считает `/batch`, а не обёртка', async () => {
+    const { db } = makeD1();
+    await ensureOpsSchema(db);
+    const env = { DB: db, REQUEST_BUDGET: '1000' } as unknown as Env;
+    let ran = false;
+    await withBudget(
+      new Request('https://astra.test/batch', { method: 'POST' }), env,
+      async () => { ran = true; return hit('/batch'); }, NOW,
+    );
+    expect(ran).toBe(true);
+    const state = await peekBudget(db, NOW, 1000, 1000);
+    // До сих пор пачка стоила 1 + N единиц: Cloudflare считает её одним запросом,
+    // а мы штрафовали клиента за экономию. `work` (обращения к миру) список
+    // дополняет `/batch` — по операции на единицу.
+    expect(state.used).toBe(1);
+    expect(state.work).toBe(0);
+  });
+
+  it('обычный запрос играет — это и запрос, и действие', async () => {
+    const { db } = makeD1();
+    await ensureOpsSchema(db);
+    const env = { DB: db, REQUEST_BUDGET: '1000' } as unknown as Env;
+    await withBudget(new Request('https://astra.test/claim', { method: 'POST' }), env,
+      async () => hit('/claim'), NOW);
+    const state = await peekBudget(db, NOW, 1000, 1000);
+    expect(state.used).toBe(1);
+    expect(state.work).toBe(1);
   });
 
   it('критичные маршруты не тратят бюджет', async () => {

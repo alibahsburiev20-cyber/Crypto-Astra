@@ -22,7 +22,7 @@
   font-size: 0.85rem;
 }
 
-/* Кнопки сетей: выбор «куда слать USDT». Отличаются от .pay-flag тем, что
+/* Кнопки сетей: выбор «куда слать USDC». Отличаются от .pay-flag тем, что
    нажимаются, и тем, что неактивная сеть обязана быть видна, а не спрятана. */
 .pay-chains {
   display: flex;
@@ -208,3 +208,305 @@
 .lang-switch { display: inline-flex; gap: 4px; margin-left: 6px; }
 .lang-btn { padding: 4px 8px; min-height: 32px; font-size: 11px; letter-spacing: .04em; }
 .lang-btn.is-active { border-color: rgba(143, 230, 255, .6); color: #bff3ff; }
+
+/* Пополнение: рядом всегда видны токен и сеть из серверной конфигурации. */
+.pay-method {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 12px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(143, 230, 255, .22);
+  border-radius: 14px;
+  background: rgba(10, 18, 36, .65);
+}
+.pay-method-token,
+.pay-method-network {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.pay-method-token img,
+.pay-network-icon {
+  display: block;
+  flex: none;
+  object-fit: contain;
+  image-rendering: auto;
+}
+.pay-method-token b { font-size: 13px; }
+.pay-method-arrow { color: var(--muted); font-size: 11px; }
+.pay-method-network { font-size: 12px; font-weight: 650; overflow-wrap: anywhere; }
+.pay-chain { display: inline-flex; align-items: center; gap: 7px; }
+.pay-chain .pay-network-icon { width: 18px; height: 18px; }
+.pay-embedded-toolbar { display: flex; justify-content: flex-end; margin: 0 0 8px; }
+.game-embedded.landing { max-width: none; margin: 0; padding: 0; }
+.game-embedded .pay-section { margin-top: 26px; }
+.game-embedded .landing-section { padding-top: 22px; }
+.pool-refresh { align-self: flex-start; font-size: 11px; padding: 6px 10px; }
+.pool-flags .pool-refresh { margin-left: auto; }
+
+/* Заявка на вывод: отдельная визуальная зона, не похожая на «отправить деньги». */
+.pay-withdraw-shell {
+  display: grid;
+  grid-template-columns: minmax(230px, .78fr) minmax(0, 1.22fr);
+  overflow: hidden;
+  border: 1px solid rgba(132, 154, 255, .22);
+  border-radius: 24px;
+  background:
+    radial-gradient(ellipse at 12% 0%, rgba(92, 75, 219, .18), transparent 55%),
+    linear-gradient(145deg, rgba(13, 19, 43, .96), rgba(5, 10, 25, .98));
+  box-shadow: 0 22px 60px rgba(0, 0, 0, .2), inset 0 1px 0 rgba(255, 255, 255, .05);
+}
+
+.pay-withdraw-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: clamp(20px, 3vw, 34px);
+  border-right: 1px solid rgba(155, 165, 255, .12);
+}
+
+.pay-withdraw-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgba(155, 140, 255, .28);
+  border-radius: 999px;
+  background: rgba(124, 97, 255, .1);
+  color: #c8c2ff;
+  font-size: .72rem;
+  font-weight: 750;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.pay-withdraw-kicker::before {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #9e8cff;
+  box-shadow: 0 0 12px rgba(158, 140, 255, .8);
+  content: '';
+}
+
+.pay-withdraw-intro h3 {
+  margin: 16px 0 10px;
+  font-size: clamp(1.45rem, 3vw, 2rem);
+  line-height: 1.12;
+}
+
+.pay-withdraw-intro > p {
+  margin: 0;
+  font-size: .9rem;
+  line-height: 1.55;
+}
+
+.pay-withdraw-art {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  margin: 14px 0 10px;
+}
+
+.pay-withdraw-art img {
+  display: block;
+  width: min(100%, 250px);
+  height: auto;
+  aspect-ratio: 1;
+  border: 1px solid rgba(126, 151, 255, .16);
+  border-radius: 20px;
+  object-fit: cover;
+  box-shadow: 0 16px 38px rgba(25, 45, 150, .24);
+}
+
+.pay-withdraw-disclaimer {
+  width: 100%;
+  margin-top: auto !important;
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 197, 103, .2);
+  border-radius: 14px;
+  background: rgba(255, 176, 32, .07);
+  color: #f4deb1;
+  font-size: .78rem !important;
+}
+
+.pay-withdraw-panel {
+  min-width: 0;
+  padding: clamp(18px, 3vw, 32px);
+  background: linear-gradient(180deg, rgba(17, 25, 51, .44), rgba(7, 12, 28, .2));
+}
+
+.pay-withdraw-status {
+  margin: 0 0 16px;
+  padding: 11px 13px;
+  border: 1px solid rgba(143, 230, 255, .17);
+  border-radius: 13px;
+  background: rgba(143, 230, 255, .06);
+  color: #c9eaff;
+  font-size: .82rem;
+  line-height: 1.45;
+}
+
+.pay-withdraw-status[data-state='ready'] {
+  border-color: rgba(104, 225, 168, .24);
+  background: rgba(67, 190, 132, .08);
+  color: #b5f0d0;
+}
+
+.pay-withdraw-status[data-state='disabled'],
+.pay-withdraw-status[data-state='stopped'],
+.pay-withdraw-status[data-state='unavailable'] {
+  border-color: rgba(255, 191, 105, .25);
+  background: rgba(255, 176, 32, .07);
+  color: #f4deb1;
+}
+
+.pay-withdraw-balance {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 20px;
+  padding: 15px 16px;
+  border: 1px solid rgba(143, 230, 255, .14);
+  border-radius: 16px;
+  background: linear-gradient(120deg, rgba(22, 41, 73, .72), rgba(15, 23, 50, .7));
+  color: #b8c7e7;
+  font-size: .86rem;
+}
+
+.pay-withdraw-balance strong {
+  color: #f2f6ff;
+  font-size: clamp(1.1rem, 3vw, 1.45rem);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.pay-withdraw-form {
+  display: grid;
+  gap: 8px;
+}
+
+.pay-withdraw-form label {
+  margin: 7px 0 0;
+  color: #c5d2ec;
+  font-size: .72rem;
+  letter-spacing: .06em;
+}
+
+.pay-withdraw-form input,
+.pay-withdraw-form select {
+  min-width: 0;
+  margin: 0;
+  min-height: 46px;
+  border-color: rgba(144, 168, 235, .22);
+  background-color: rgba(4, 9, 22, .78);
+  font-size: .94rem;
+}
+
+.pay-withdraw-form input::placeholder { color: #71809e; }
+.pay-withdraw-form input:disabled,
+.pay-withdraw-form select:disabled { opacity: .55; }
+
+.pay-withdraw-amount {
+  display: flex;
+  align-items: center;
+  border: 1px solid rgba(144, 168, 235, .22);
+  border-radius: 12px;
+  background: rgba(4, 9, 22, .78);
+}
+
+.pay-withdraw-amount:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.pay-withdraw-amount input {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.pay-withdraw-amount input:focus-visible { outline: 0; }
+.pay-withdraw-amount span { padding: 0 15px; color: #9daecc; font-size: .8rem; font-weight: 750; }
+
+.pay-withdraw-help {
+  margin: 0 0 3px;
+  color: #8e9bb5;
+  font-size: .75rem;
+  line-height: 1.5;
+}
+
+.pay-withdraw-submit {
+  width: 100%;
+  margin-top: 8px;
+  min-height: 48px;
+  border-radius: 13px;
+}
+
+.pay-withdraw-message {
+  min-height: 1.2em;
+  margin: 0;
+  color: #a9d8f5;
+  font-size: .82rem;
+  line-height: 1.45;
+}
+
+.pay-withdraw-message.is-error { color: #ffadad; }
+.pay-withdraw-message.is-success { color: #8eebb7; }
+
+.pay-withdraw-requests {
+  margin-top: 18px;
+  padding-top: 17px;
+  border-top: 1px solid rgba(155, 165, 255, .12);
+}
+
+.pay-withdraw-requests h4 { margin: 0 0 10px; font-size: .9rem; }
+.pay-withdraw-list { display: grid; gap: 8px; }
+
+.pay-withdraw-request {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px 12px;
+  padding: 10px 12px;
+  border: 1px solid rgba(145, 160, 206, .12);
+  border-radius: 12px;
+  background: rgba(4, 9, 22, .34);
+}
+
+.pay-withdraw-request-main { min-width: 0; }
+.pay-withdraw-request-main strong { display: block; font-size: .86rem; font-variant-numeric: tabular-nums; }
+.pay-withdraw-request-main small { display: block; margin-top: 3px; color: #8e9bb5; font-size: .7rem; overflow-wrap: anywhere; }
+.pay-withdraw-request-meta { color: #8e9bb5; font-size: .7rem; text-align: right; }
+.pay-withdraw-request-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 18ch;
+  padding: 4px 8px;
+  border: 1px solid rgba(143, 230, 255, .15);
+  border-radius: 999px;
+  background: rgba(143, 230, 255, .06);
+  color: #c9eaff;
+  font-size: .68rem;
+  line-height: 1.25;
+  text-align: center;
+}
+
+@media (max-width: 720px) {
+  .pay-withdraw-shell { grid-template-columns: 1fr; }
+  .pay-withdraw-intro { border-right: 0; border-bottom: 1px solid rgba(155, 165, 255, .12); }
+  .pay-withdraw-art img { width: min(100%, 210px); }
+}
+
+@media (max-width: 420px) {
+  .pay-withdraw-balance { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .pay-withdraw-request { grid-template-columns: 1fr; }
+  .pay-withdraw-request-meta { display: flex; justify-content: space-between; align-items: center; text-align: left; }
+}

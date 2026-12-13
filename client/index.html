@@ -11,6 +11,7 @@
        и пересоберите клиент: node scripts/embed-client.mjs -->
   <link rel="icon" type="image/png" href="/icons/currency/astra.png">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/pay.css">
 </head>
 <body>
   <div class="stars" aria-hidden="true"></div>
@@ -338,13 +339,13 @@
         <button type="button" data-view="ledger" class="side-item">
           <img src="/icons/nav/ledger.png" alt="" width="20" height="20">Журнал
         </button>
-        <p class="side-sep">Вне игры</p>
-        <a class="side-item side-shop" href="/pay.html">
+        <p class="side-sep">Витрина и отчёт</p>
+        <button type="button" data-view="shop" class="side-item side-shop">
           <img src="/icons/nav/pay.png" alt="" width="20" height="20">Магазин
-        </a>
-        <a class="side-item" href="/pool.html">
+        </button>
+        <button type="button" data-view="pool" class="side-item">
           <img src="/icons/nav/pool.png" alt="" width="20" height="20">Astra Pool · отчёт
-        </a>
+        </button>
       </nav>
       <p class="side-foot">ASTRA — внутриигровая валюта. Это не деньги и не токен.</p>
     </aside>
@@ -387,7 +388,8 @@
         <button type="button" data-view="boxes"><img class="dock-ico" src="/icons/nav/boxes.png" alt="" width="18" height="18">Боксы</button>
         <button type="button" data-view="arena"><img class="dock-ico" src="/icons/ui/arena.png" alt="" width="18" height="18">Арена</button>
         <button type="button" data-view="arcade"><img class="dock-ico" src="/icons/nav/arcade.png" alt="" width="18" height="18">Аркада</button>
-        <button type="button" data-nav="/pay.html"><img class="dock-ico" src="/icons/nav/pay.png" alt="" width="18" height="18">Магазин</button>
+        <button type="button" data-view="shop"><img class="dock-ico" src="/icons/nav/pay.png" alt="" width="18" height="18">Магазин</button>
+        <button type="button" data-view="pool"><img class="dock-ico" src="/icons/nav/pool.png" alt="" width="18" height="18">Пул</button>
         <button type="button" data-view="guild"><img class="dock-ico" src="/icons/nav/guild.png" alt="" width="18" height="18">Команда</button>
         <button type="button" data-view="wallet"><img class="dock-ico" src="/icons/nav/wallet.png" alt="" width="18" height="18">Кошелёк</button>
         <button type="button" data-view="ledger"><img class="dock-ico" src="/icons/nav/ledger.png" alt="" width="18" height="18">Журнал</button>
