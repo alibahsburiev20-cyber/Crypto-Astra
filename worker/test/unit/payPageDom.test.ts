@@ -150,6 +150,13 @@ describe('pay.html в браузерном DOM', () => {
     await tick();
     const buttons = [...window.document.querySelectorAll('[data-pay="chains"] button')];
     expect(buttons.map((b) => b.dataset.chain)).toEqual(['bsc', 'polygon']);
+    expect(buttons[0]?.querySelector('img')?.getAttribute('src')).toBe('/icons/networks/bnb.png');
+    expect(buttons[1]?.querySelector('img')?.getAttribute('src')).toBe('/icons/networks/polygon.png');
+    const method = window.document.querySelector('[data-pay="method"]')!;
+    expect(method.hasAttribute('hidden')).toBe(false);
+    expect(method.querySelector('[data-pay="asset"]')?.textContent).toBe('USDT');
+    expect([...method.querySelectorAll('img')].map((img) => img.getAttribute('src')))
+      .toContain('/icons/networks/bnb.png');
     // Адрес без выбора игрока — активной сетью сервера, и это BNB.
     expect(window.document.querySelector('[data-pay="address"]')?.textContent).toBe(BNB_ADDR);
     const polygon = buttons.find((b) => b.dataset.chain === 'polygon')!;

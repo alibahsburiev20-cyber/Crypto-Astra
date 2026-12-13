@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/pay.css">
 </head>
-<body class="pool-page">
+<body class="pool-page" data-pay-page>
   <div class="stars" aria-hidden="true"></div>
 
   <header class="brandbar">
@@ -55,6 +55,14 @@
     <section class="pay-section" aria-labelledby="pay-deposit-title">
       <h3 id="pay-deposit-title" data-i18n="deposit.title">Пополнить баланс</h3>
       <p class="pay-muted" data-i18n="deposit.lead">Пополнение идёт переводом USDT на личный адрес игрока. Адрес выдаётся один раз на сеть и не меняется: по нему сервер узнаёт, чей это перевод. Сеть указана под адресом — другая сеть или другая монета не дойдут, а адрес каждой сети свой.</p>
+      <div class="pay-method" data-pay="method" aria-label="Валюта и сеть пополнения" hidden>
+        <span class="pay-method-token">
+          <img src="/icons/currency/usdt.png" alt="" width="28" height="28">
+          <b data-pay="asset">USDT</b>
+        </span>
+        <span class="pay-method-arrow" aria-hidden="true">в сети</span>
+        <span class="pay-method-network" data-pay="method-network">Сеть загружается…</span>
+      </div>
       <div class="pay-chains" data-pay="chains" role="group" aria-label="Сеть USDT" hidden></div>
       <div class="pay-deposit">
         <p class="pay-address" data-pay="address" data-i18n="deposit.address">Войдите в игру, чтобы получить адрес.</p>
