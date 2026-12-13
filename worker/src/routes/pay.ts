@@ -40,7 +40,7 @@ import { parsePayChain, type PayChain } from '../pay/units';
 import { readCursor } from '../pay/evm/deposits';
 import { requireAdmin, requireOwner } from '../http/admin';
 import {
-  DAILY_LIMIT_MICRO, MIN_WITHDRAW_MICRO, PayoutError, approveWithdrawal, confirmWithdrawal, minWithdrawMicro,
+  DAILY_LIMIT_MICRO, MAX_WITHDRAW_MICRO, PayoutError, approveWithdrawal, confirmWithdrawal, minWithdrawMicro,
   failWithdrawal, listWithdrawals, markBroadcast, markSent, requestWithdrawal, reserveWithdrawal,
   withdrawalQueue,
 } from '../pay/payouts';
@@ -372,17 +372,33 @@ export async function payWithdrawals(env: Env, auth: AuthContext): Promise<Respo
     payBalanceMicro(env.DB, auth.userId),
     isPayoutsStopped(env.DB),
   ]);
+  // Keep the choices and limits on the same server-side allowlist that accepts
+  // POST /pay/withdraw. The browser must not invent a chain or its minimum.
+  const payoutConfig = enabledChains(env);
+  const withdrawalNetworks = payoutConfig.error ? [] : payoutConfig.chains.map((chain) => {
+    const spec = chainSpecFor(env, chain, flags);
+    return {
+      chain,
+      label: spec.label,
+      asset: spec.asset,
+      ready: Boolean(spec.ready.payouts),
+      minAmountMicro: minWithdrawMicro(chain),
+    };
+  });
+  const activeSpec = chainSpec(env, flags);
   return json({
     ok: true,
     asset: 'USD',
-    withdrawalAsset: chainSpec(env, flags).asset,
+    withdrawalAsset: activeSpec.asset,
     balanceMicro,
     balance: formatMicroUsdt(balanceMicro),
     payoutsEnabled: flags.payouts && !stopped,
     stopped,
-    // Планка зависит от сети: на BEP-20 она ниже, и игрок должен видеть ровно ту,
-    // которая действует для выбранной им цепи.
-    minAmountMicro: minWithdrawMicro(chainSpec(env, flags).chain),
+    withdrawalNetworks,
+    // Keep the active-chain minimum for older clients; new clients use the
+    // per-network value above so the selected chain always shows the right one.
+    minAmountMicro: minWithdrawMicro(activeSpec.chain),
+    maxAmountMicro: MAX_WITHDRAW_MICRO,
     dailyLimitMicro: DAILY_LIMIT_MICRO,
     items,
     now: Date.now(),

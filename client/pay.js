@@ -22,11 +22,22 @@ let depositsEnabled = true;
 let payAsset = 'USDC';
 let lastAddressData = null;
 let lang = 'ru';
+let withdrawalData = null;
+let withdrawalNetworks = [];
+let withdrawalLoadState = 'initial';
+let selectedWithdrawalChain = '';
+let withdrawalBusy = false;
+let withdrawalPending = null;
+let withdrawalMessageKey = '';
+let withdrawalMessageParams = {};
+let withdrawalMessageType = '';
 
 /** Язык интерфейса: выбор игрока важнее языка браузера. */
 function setLang(next) {
   lang = applyI18n(document, next);
   try { localStorage.setItem('astra:lang', lang); } catch { /* приватный режим */ }
+  if (withdrawalLoadState !== 'initial') renderWithdrawalPanel();
+  renderWithdrawalMessage();
 }
 
 function initialLang() {
@@ -291,7 +302,7 @@ const DEPOSIT_ERRORS = {
   bad_chain: 'Сеть не распознана — обновите страницу и выберите её заново.',
   usdc_contract_missing: 'Сервер не знает контракт USDC для этой сети — приём выключен.',
   pay_chain_unknown: 'В настройках указана неизвестная сеть, поэтому деньги не принимаются.',
-  rail_not_ready: 'Эта сеть пока не готова для пополнений. Выберите другую сеть или попробуйте позже.', 
+  rail_not_ready: 'Эта сеть пока не готова для пополнений. Выберите другую сеть или попробуйте позже.',
   // Сеть в базе и формат адреса разошлись — такое возможно только после ручной
   // правки. Смену сети этот код ловить больше не должен: адрес теперь привязан к
   // сети, и при переезде игрок получает второй адрес, а не отказ.
@@ -540,6 +551,443 @@ function networkNote(data, lang) {
   return `Сеть: ${label}. Токен: ${asset}${contract}.${conf}${rounding}`;
 }
 
+const WITHDRAWAL_STATUS_KEYS = {
+  requested: 'withdrawal.stateRequested',
+  approved: 'withdrawal.stateApproved',
+  reserved: 'withdrawal.stateReserved',
+  broadcasting: 'withdrawal.stateBroadcasting',
+  sent: 'withdrawal.stateSent',
+  confirmed: 'withdrawal.stateConfirmed',
+  failed: 'withdrawal.stateFailed',
+  manual: 'withdrawal.stateManual',
+};
+
+const WITHDRAWAL_ERROR_KEYS = {
+  bad_address: 'withdrawal.errorBadAddress',
+  bad_amount: 'withdrawal.validationAmount',
+  bad_idem_key: 'withdrawal.errorDefault',
+  insufficient_funds: 'withdrawal.errorInsufficient',
+  below_minimum: 'withdrawal.errorMinimum',
+  above_maximum: 'withdrawal.errorMaximum',
+  daily_limit: 'withdrawal.errorDailyLimit',
+  payouts_disabled: 'withdrawal.errorDisabled',
+  payouts_stopped: 'withdrawal.errorStopped',
+  chain_not_enabled: 'withdrawal.errorChain',
+  bad_chain: 'withdrawal.errorChain',
+  pay_chain_unknown: 'withdrawal.errorChain',
+  pay_unavailable: 'withdrawal.errorUnavailable',
+  payments_disabled: 'withdrawal.errorUnavailable',
+  no_session: 'withdrawal.errorSession',
+};
+
+function localeTag() {
+  return lang === 'de' ? 'de-DE' : lang === 'en' ? 'en-US' : 'ru-RU';
+}
+
+/** Format integer micro-dollars without floating-point rounding. */
+function formatMicroAmount(value) {
+  const micro = Number(value);
+  if (!Number.isSafeInteger(micro) || micro < 0) return '—';
+  const whole = Math.floor(micro / 1_000_000);
+  const fraction = String(micro % 1_000_000).padStart(6, '0').replace(/0+$/, '').padEnd(2, '0');
+  const locale = localeTag();
+  const grouped = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(whole);
+  const decimal = new Intl.NumberFormat(locale, { minimumFractionDigits: 1 })
+    .formatToParts(1.1).find((part) => part.type === 'decimal')?.value || '.';
+  return `${grouped}${decimal}${fraction}`;
+}
+
+function parseMicroAmount(value) {
+  const text = String(value ?? '').trim().replace(',', '.');
+  const match = /^(\d{1,12})(?:\.(\d{1,6}))?$/.exec(text);
+  if (!match) return null;
+  try {
+    const whole = BigInt(match[1]);
+    const fraction = BigInt(String(match[2] || '').padEnd(6, '0') || '0');
+    const micro = whole * 1_000_000n + fraction;
+    if (micro <= 0n || micro > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+    return Number(micro);
+  } catch {
+    return null;
+  }
+}
+
+function interpolate(key, params = {}) {
+  let text = t(lang, key);
+  for (const [name, value] of Object.entries(params)) {
+    text = text.replaceAll(`{${name}}`, String(value));
+  }
+  return text;
+}
+
+function setWithdrawalStatus(key, state) {
+  const node = $('[data-pay="withdraw-status"]');
+  if (!node) return;
+  node.dataset.state = state;
+  node.textContent = t(lang, key);
+}
+
+function renderWithdrawalMessage() {
+  const node = $('[data-pay="withdraw-message"]');
+  if (!node) return;
+  node.textContent = withdrawalMessageKey ? interpolate(withdrawalMessageKey, withdrawalMessageParams) : '';
+  node.classList.toggle('is-error', withdrawalMessageType === 'error');
+  node.classList.toggle('is-success', withdrawalMessageType === 'success');
+}
+
+function setWithdrawalMessage(key = '', params = {}, type = '') {
+  withdrawalMessageKey = key;
+  withdrawalMessageParams = params;
+  withdrawalMessageType = type;
+  renderWithdrawalMessage();
+}
+
+function currentWithdrawalNetwork() {
+  const select = $('[data-pay="withdraw-chain"]');
+  const chain = String(select?.value || selectedWithdrawalChain || '');
+  return withdrawalNetworks.find((network) => String(network.chain) === chain) || null;
+}
+
+function renderWithdrawalNetworks() {
+  const select = $('[data-pay="withdraw-chain"]');
+  if (!select) return;
+  const previous = selectedWithdrawalChain || select.value;
+  select.replaceChildren();
+  if (!withdrawalNetworks.length) {
+    const option = document.createElement('option');
+    option.value = '';
+    option.textContent = t(lang, 'withdrawal.noNetworks');
+    option.disabled = true;
+    option.selected = true;
+    select.append(option);
+    selectedWithdrawalChain = '';
+    return;
+  }
+
+  for (const network of withdrawalNetworks) {
+    const option = document.createElement('option');
+    option.value = String(network.chain || '');
+    const label = String(network.label || network.chain || '');
+    const asset = String(network.asset || withdrawalData?.withdrawalAsset || '');
+    const unavailable = network.ready !== true;
+    option.textContent = `${label}${asset ? ` · ${asset}` : ''}${unavailable ? ` — ${t(lang, 'withdrawal.networkNotReady')}` : ''}`;
+    option.disabled = unavailable;
+    select.append(option);
+  }
+
+  const selected = withdrawalNetworks.find((network) => String(network.chain) === previous && network.ready === true)
+    || withdrawalNetworks.find((network) => network.ready === true)
+    || withdrawalNetworks[0];
+  selectedWithdrawalChain = selected ? String(selected.chain) : '';
+  select.value = selectedWithdrawalChain;
+}
+
+function renderWithdrawalLimits() {
+  const node = $('[data-pay="withdraw-limits"]');
+  if (!node) return;
+  const network = currentWithdrawalNetwork();
+  const data = withdrawalData;
+  if (!network || !data) {
+    node.textContent = t(lang, 'withdrawal.noNetworks');
+    return;
+  }
+  const minimum = Number(network.minAmountMicro ?? data.minAmountMicro);
+  const maximum = Number(data.maxAmountMicro);
+  const daily = Number(data.dailyLimitMicro);
+  if (![minimum, maximum, daily].every(Number.isSafeInteger)) {
+    node.textContent = t(lang, 'withdrawal.networkHint');
+    return;
+  }
+  node.textContent = interpolate('withdrawal.limits', {
+    min: formatMicroAmount(minimum),
+    max: formatMicroAmount(maximum),
+    daily: formatMicroAmount(daily),
+  });
+}
+
+function renderWithdrawalHistoryMessage(key) {
+  const host = $('[data-pay="withdrawal-history"]');
+  if (!host) return;
+  host.replaceChildren();
+  const message = document.createElement('p');
+  message.className = 'pay-muted';
+  message.setAttribute('role', 'listitem');
+  message.textContent = t(lang, key);
+  host.append(message);
+}
+
+function renderWithdrawalHistory(items) {
+  const host = $('[data-pay="withdrawal-history"]');
+  if (!host) return;
+  host.replaceChildren();
+  const rows = Array.isArray(items) ? items : [];
+  if (!rows.length) {
+    const empty = document.createElement('p');
+    empty.className = 'pay-muted';
+    empty.setAttribute('role', 'listitem');
+    empty.textContent = t(lang, 'withdrawal.empty');
+    host.append(empty);
+    return;
+  }
+
+  for (const item of rows) {
+    const row = document.createElement('article');
+    row.className = 'pay-withdraw-request';
+    row.setAttribute('role', 'listitem');
+
+    const main = document.createElement('div');
+    main.className = 'pay-withdraw-request-main';
+    const amount = document.createElement('strong');
+    amount.textContent = `${formatMicroAmount(item.amountMicro)} USD`;
+    const detail = document.createElement('small');
+    const address = String(item.address || '');
+    const shortAddress = address.length > 20 ? `${address.slice(0, 9)}…${address.slice(-7)}` : address;
+    const network = withdrawalNetworks.find((entry) => String(entry.chain) === String(item.chain));
+    detail.textContent = `${network?.label || String(item.chain || '')}${shortAddress ? ` · ${shortAddress}` : ''}`;
+    if (address) detail.title = address;
+    main.append(amount, detail);
+
+    const meta = document.createElement('div');
+    meta.className = 'pay-withdraw-request-meta';
+    const createdAt = Number(item.createdAt);
+    const date = document.createElement('time');
+    const createdDate = new Date(createdAt);
+    if (Number.isFinite(createdAt) && createdAt > 0 && Number.isFinite(createdDate.getTime())) {
+      date.dateTime = createdDate.toISOString();
+      date.textContent = createdDate.toLocaleDateString(localeTag());
+    } else {
+      date.textContent = '—';
+    }
+    const status = document.createElement('span');
+    status.className = 'pay-withdraw-request-status';
+    status.textContent = t(lang, WITHDRAWAL_STATUS_KEYS[String(item.status)] || 'withdrawal.stateUnknown');
+    meta.append(date, status);
+    row.append(main, meta);
+    host.append(row);
+  }
+}
+
+function updateWithdrawalControls() {
+  const select = $('[data-pay="withdraw-chain"]');
+  const address = $('[data-pay="withdraw-address"]');
+  const amount = $('[data-pay="withdraw-amount"]');
+  const submit = $('[data-pay="withdraw-submit"]');
+  const hasReadyNetwork = withdrawalNetworks.some((network) => network.ready === true);
+  const enabled = Boolean(
+    currentToken() && withdrawalData?.payoutsEnabled === true && withdrawalData?.stopped !== true
+      && hasReadyNetwork && withdrawalLoadState === 'ready',
+  );
+  if (select) select.disabled = !enabled || withdrawalBusy || !hasReadyNetwork;
+  if (address) address.disabled = !enabled || withdrawalBusy;
+  if (amount) amount.disabled = !enabled || withdrawalBusy;
+  if (submit) {
+    submit.disabled = !enabled || withdrawalBusy;
+    if (!withdrawalBusy) submit.textContent = t(lang, 'withdrawal.submit');
+  }
+}
+
+function renderWithdrawalPanel() {
+  const balance = $('[data-pay="withdraw-balance"]');
+  const data = withdrawalData;
+
+  if (!currentToken() || withdrawalLoadState === 'guest') {
+    setWithdrawalStatus('withdrawal.statusGuest', 'disabled');
+    if (balance) balance.textContent = '— USD';
+    renderWithdrawalNetworks();
+    renderWithdrawalHistoryMessage('withdrawal.historySignIn');
+    renderWithdrawalLimits();
+    updateWithdrawalControls();
+    return;
+  }
+
+  if (!data && withdrawalLoadState === 'loading') {
+    setWithdrawalStatus('withdrawal.statusChecking', 'checking');
+    if (balance) balance.textContent = '— USD';
+    renderWithdrawalNetworks();
+    renderWithdrawalHistoryMessage('withdrawal.historyLoading');
+    renderWithdrawalLimits();
+    updateWithdrawalControls();
+    return;
+  }
+
+  if (!data || withdrawalLoadState === 'unavailable') {
+    setWithdrawalStatus('withdrawal.statusUnavailable', 'unavailable');
+    if (balance) balance.textContent = '— USD';
+    renderWithdrawalNetworks();
+    renderWithdrawalHistoryMessage('withdrawal.historyUnavailable');
+    renderWithdrawalLimits();
+    updateWithdrawalControls();
+    return;
+  }
+
+  if (balance) balance.textContent = `${formatMicroAmount(data.balanceMicro)} USD`;
+  renderWithdrawalNetworks();
+  renderWithdrawalLimits();
+  renderWithdrawalHistory(data.items);
+
+  const hasReadyNetwork = withdrawalNetworks.some((network) => network.ready === true);
+  if (data.stopped === true) {
+    setWithdrawalStatus('withdrawal.statusStopped', 'stopped');
+  } else if (data.payoutsEnabled === true && hasReadyNetwork) {
+    setWithdrawalStatus('withdrawal.statusReady', 'ready');
+  } else if (data.payoutsEnabled === true && !hasReadyNetwork) {
+    setWithdrawalStatus('withdrawal.noNetworks', 'unavailable');
+  } else {
+    setWithdrawalStatus('withdrawal.statusDisabled', 'disabled');
+  }
+  updateWithdrawalControls();
+}
+
+async function loadWithdrawals() {
+  withdrawalLoadState = 'loading';
+  renderWithdrawalPanel();
+  if (!currentToken()) {
+    withdrawalData = null;
+    withdrawalNetworks = [];
+    withdrawalLoadState = 'guest';
+    renderWithdrawalPanel();
+    return;
+  }
+
+  try {
+    const res = await api('/pay/withdrawals');
+    if (!res.ok || !res.data) {
+      withdrawalData = null;
+      withdrawalNetworks = [];
+      withdrawalLoadState = res.data?.error === 'no_session' ? 'guest' : 'unavailable';
+      renderWithdrawalPanel();
+      return;
+    }
+
+    withdrawalData = res.data;
+    withdrawalNetworks = Array.isArray(res.data.withdrawalNetworks)
+      ? res.data.withdrawalNetworks.filter((network) => network && typeof network === 'object')
+      : [];
+    withdrawalLoadState = 'ready';
+    renderWithdrawalPanel();
+  } catch {
+    withdrawalData = null;
+    withdrawalNetworks = [];
+    withdrawalLoadState = 'unavailable';
+    renderWithdrawalPanel();
+  }
+}
+
+function withdrawalErrorKey(code) {
+  return WITHDRAWAL_ERROR_KEYS[String(code || '')] || 'withdrawal.errorDefault';
+}
+
+function wireWithdrawal() {
+  const form = $('[data-pay="withdraw-form"]');
+  if (form) form.addEventListener('submit', submitWithdrawalRequest);
+
+  const select = $('[data-pay="withdraw-chain"]');
+  if (select) select.addEventListener('change', () => {
+    selectedWithdrawalChain = String(select.value || '');
+    renderWithdrawalLimits();
+    updateWithdrawalControls();
+    setWithdrawalMessage();
+  });
+
+  for (const field of [$('[data-pay="withdraw-address"]'), $('[data-pay="withdraw-amount"]')]) {
+    if (!field) continue;
+    field.addEventListener('input', () => {
+      field.removeAttribute('aria-invalid');
+      setWithdrawalMessage();
+    });
+  }
+}
+
+async function submitWithdrawalRequest(event) {
+  event.preventDefault();
+  setWithdrawalMessage();
+  const data = withdrawalData;
+  const network = currentWithdrawalNetwork();
+  const addressField = $('[data-pay="withdraw-address"]');
+  const amountField = $('[data-pay="withdraw-amount"]');
+  const submit = $('[data-pay="withdraw-submit"]');
+  const address = String(addressField?.value || '').trim();
+  const amountMicro = parseMicroAmount(amountField?.value);
+
+  if (!currentToken() || !data?.payoutsEnabled || data.stopped === true || withdrawalLoadState !== 'ready') {
+    setWithdrawalMessage(data?.stopped ? 'withdrawal.errorStopped' : 'withdrawal.errorDisabled', {}, 'error');
+    return;
+  }
+  if (!network || network.ready !== true) {
+    setWithdrawalMessage('withdrawal.errorChain', {}, 'error');
+    return;
+  }
+  if (!address) {
+    addressField?.setAttribute('aria-invalid', 'true');
+    setWithdrawalMessage('withdrawal.validationAddress', {}, 'error');
+    addressField?.focus();
+    return;
+  }
+  if (amountMicro === null) {
+    amountField?.setAttribute('aria-invalid', 'true');
+    setWithdrawalMessage('withdrawal.validationAmount', {}, 'error');
+    amountField?.focus();
+    return;
+  }
+
+  const minimum = Number(network.minAmountMicro ?? data.minAmountMicro);
+  const maximum = Number(data.maxAmountMicro);
+  const balance = Number(data.balanceMicro);
+  if (Number.isSafeInteger(minimum) && amountMicro < minimum) {
+    amountField?.setAttribute('aria-invalid', 'true');
+    setWithdrawalMessage('withdrawal.validationMinimum', {}, 'error');
+    amountField?.focus();
+    return;
+  }
+  if (Number.isSafeInteger(maximum) && amountMicro > maximum) {
+    amountField?.setAttribute('aria-invalid', 'true');
+    setWithdrawalMessage('withdrawal.validationMaximum', {}, 'error');
+    amountField?.focus();
+    return;
+  }
+  if (Number.isSafeInteger(balance) && amountMicro > balance) {
+    amountField?.setAttribute('aria-invalid', 'true');
+    setWithdrawalMessage('withdrawal.validationBalance', {}, 'error');
+    amountField?.focus();
+    return;
+  }
+
+  const fingerprint = `${network.chain}\u0000${address}\u0000${amountMicro}`;
+  if (!withdrawalPending || withdrawalPending.fingerprint !== fingerprint) {
+    withdrawalPending = { fingerprint, key: newKey() };
+  }
+  withdrawalBusy = true;
+  if (submit) submit.textContent = t(lang, 'withdrawal.submitting');
+  updateWithdrawalControls();
+
+  try {
+    const res = await api('/pay/withdraw', {
+      method: 'POST',
+      headers: { 'Idempotency-Key': withdrawalPending.key },
+      body: JSON.stringify({ chain: network.chain, address, amountMicro }),
+    });
+    if (!res.ok || !res.data?.withdrawal?.id) {
+      const code = res.data?.error;
+      setWithdrawalMessage(withdrawalErrorKey(code), {}, 'error');
+      if (code === 'payouts_disabled' || code === 'payouts_stopped') await loadWithdrawals();
+      return;
+    }
+
+    const id = String(res.data.withdrawal.id);
+    setWithdrawalMessage(res.data.duplicated ? 'withdrawal.duplicate' : 'withdrawal.success', { id }, 'success');
+    withdrawalPending = null;
+    if (!res.data.duplicated && amountField) amountField.value = '';
+    await loadWithdrawals();
+  } catch {
+    // The POST may have reached the server even if its response was lost. Keep
+    // the same key for identical details so a retry cannot create a second row.
+    setWithdrawalMessage('withdrawal.errorConnection', {}, 'error');
+  } finally {
+    withdrawalBusy = false;
+    updateWithdrawalControls();
+  }
+}
+
 async function boot({ firstMount = true } = {}) {
   setLang(initialLang());
   const [catalog, status, session] = await Promise.all([
@@ -592,6 +1040,7 @@ async function boot({ firstMount = true } = {}) {
   if (!mountedRoots.has(activeRoot)) {
     mountedRoots.add(activeRoot);
     wireDeposit();
+    wireWithdrawal();
     for (const button of $all('[data-lang]')) {
       button.addEventListener('click', () => {
         setLang(button.dataset.lang);
@@ -612,13 +1061,16 @@ async function boot({ firstMount = true } = {}) {
   if (!session) {
     setText('[data-pay="balance"]', '—');
     setText('[data-pay="wallet-hint"]', 'Войдите в игру, чтобы увидеть баланс.');
+    await loadWithdrawals();
   } else if (paymentsEnabled) {
     await loadAccount();
+    await loadWithdrawals();
   } else {
     setText('[data-pay="balance"]', '—');
     setText('[data-pay="wallet-hint"]', 'Платёжный контур выключен.');
     setText('[data-pay="premium"]', 'Premium недоступен, пока магазин выключен.');
     renderHistory([]);
+    await loadWithdrawals();
   }
 
   if (autoLoadDeposit) {
@@ -655,6 +1107,16 @@ export function resetPayScreen(root = activeRoot) {
   payAsset = 'USDC';
   lastAddressData = null;
   depositsEnabled = false;
+  withdrawalData = null;
+  withdrawalNetworks = [];
+  withdrawalLoadState = 'guest';
+  selectedWithdrawalChain = '';
+  withdrawalBusy = false;
+  withdrawalPending = null;
+  setWithdrawalMessage();
+  for (const field of [$('[data-pay="withdraw-address"]'), $('[data-pay="withdraw-amount"]')]) {
+    if (field) field.value = '';
+  }
   setText('[data-pay="balance"]', '—');
   setText('[data-pay="wallet-hint"]', 'Войдите в игру, чтобы увидеть баланс.');
   setText('[data-pay="premium"]', 'Premium: войдите в игру.');
@@ -662,6 +1124,7 @@ export function resetPayScreen(root = activeRoot) {
   setText('[data-pay="purchases"]', 'Покупки: проверяем…');
   renderProducts({ products: [] }, false, false, 'Каталог загружается после входа.');
   renderHistory([]);
+  renderWithdrawalPanel();
   const qrBox = $('[data-pay="qr-box"]');
   const qr = $('[data-pay="qr"]');
   if (qrBox) qrBox.hidden = true;

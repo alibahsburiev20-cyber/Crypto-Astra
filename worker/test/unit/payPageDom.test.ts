@@ -25,16 +25,18 @@ const stripModule = (text: string): string => text
 
 function boot(handler: Handler, savedLang?: string) {
   const calls: string[] = [];
+  const requests: Array<{ url: string; init?: RequestInit }> = [];
   const dom = new JSDOM(html, {
     url: 'https://play.example/pay.html',
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   });
   const { window } = dom;
-  window.fetch = (async (input: RequestInfo | URL) => {
+  window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     calls.push(url);
-    const { status, body, text, bytes } = handler(url);
+    requests.push({ url, init });
+    const { status, body, text, bytes } = handler(url, init);
     return {
       status,
       ok: status >= 200 && status < 300,
@@ -46,7 +48,7 @@ function boot(handler: Handler, savedLang?: string) {
   }) as typeof window.fetch;
   if (savedLang) window.localStorage.setItem('astra:lang', savedLang);
   window.eval(`${stripModule(i18n)}\n${stripModule(script)}`);
-  return { dom, window, calls };
+  return { dom, window, calls, requests };
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 30));
@@ -333,6 +335,107 @@ describe('pay.html в браузерном DOM', () => {
     expect(note).toContain('Для Polygon');
     expect(note).toContain('не задан тестовый контракт USDC');
     expect(note).not.toContain('polygon_usdc_contract_missing');
+  });
+
+  it('вывод показывает ответ API и не отправляет заявку при выключенном флаге', async () => {
+    const network = { chain: 'bsc', label: 'BNB Chain · USDC', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 };
+    const { window, calls } = boot((url) => {
+      if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
+      if (url.endsWith('/pay/products.json')) {
+        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'ready', products: [], chain: 'bsc', networks: [network] } };
+      }
+      if (url.endsWith('/pay/status.json')) {
+        return { status: 200, body: { ok: true, chain: 'bsc', flags: { payments: true, deposits: false, purchases: false, payouts: false }, networks: [network] } };
+      }
+      if (url.endsWith('/pay/account.json')) {
+        return { status: 200, body: { ok: true, balanceMicro: 12_000_000, balance: '12.000000', history: [], entitlements: [] } };
+      }
+      if (url.endsWith('/pay/withdrawals')) {
+        return {
+          status: 200,
+          body: {
+            ok: true, asset: 'USD', withdrawalAsset: 'USDC', balanceMicro: 12_000_000,
+            payoutsEnabled: false, stopped: false, minAmountMicro: 1_000_000,
+            maxAmountMicro: 5_000_000_000, dailyLimitMicro: 20_000_000_000,
+            withdrawalNetworks: [network], items: [],
+          },
+        };
+      }
+      return { status: 404, body: { error: 'not_found' } };
+    }, 'ru');
+    await tick();
+
+    expect(calls.some((url) => url.endsWith('/pay/withdrawals'))).toBe(true);
+    expect(window.document.querySelector('[data-pay="withdraw-status"]')?.textContent).toContain('Заявки на вывод сейчас выключены');
+    expect((window.document.querySelector('[data-pay="withdraw-submit"]') as HTMLButtonElement).disabled).toBe(true);
+    expect((window.document.querySelector('[data-pay="withdraw-balance"]')?.textContent || '')).toContain('12,00 USD');
+
+    const form = window.document.querySelector('[data-pay="withdraw-form"]')!;
+    form.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+    expect(calls.some((url) => url.endsWith('/pay/withdraw'))).toBe(false);
+  });
+
+  it('отправляет валидную заявку с выбранной сетью, суммой в micro-USD и ключом повтора', async () => {
+    const networks = [
+      { chain: 'bsc', label: 'BNB Chain', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 },
+      { chain: 'polygon', label: 'Polygon PoS', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 },
+    ];
+    const address = `0x${'a'.repeat(40)}`;
+    const requests: Array<{ url: string; init?: RequestInit }> = [];
+    let created = false;
+    const { window } = boot((url, init) => {
+      requests.push({ url, init });
+      if (url.endsWith('/auth/refresh')) return { status: 200, body: { access_token: 'tok' } };
+      if (url.endsWith('/pay/products.json')) {
+        return { status: 200, body: { ok: true, purchasesEnabled: false, wallets: 'ready', products: [], chain: 'bsc', networks } };
+      }
+      if (url.endsWith('/pay/status.json')) {
+        return { status: 200, body: { ok: true, chain: 'bsc', flags: { payments: true, deposits: false, purchases: false, payouts: true }, networks } };
+      }
+      if (url.endsWith('/pay/account.json')) {
+        return { status: 200, body: { ok: true, balanceMicro: 50_000_000, balance: '50.000000', history: [], entitlements: [] } };
+      }
+      if (url.endsWith('/pay/withdrawals')) {
+        return {
+          status: 200,
+          body: {
+            ok: true, asset: 'USD', withdrawalAsset: 'USDC', balanceMicro: 50_000_000,
+            payoutsEnabled: true, stopped: false, minAmountMicro: 1_000_000,
+            maxAmountMicro: 5_000_000_000, dailyLimitMicro: 20_000_000_000,
+            withdrawalNetworks: networks,
+            items: created ? [{ id: 'wd_test', address, chain: 'polygon', amount: '12.500000', amountMicro: 12_500_000, status: 'requested', createdAt: Date.now(), txid: null }] : [],
+          },
+        };
+      }
+      if (url.endsWith('/pay/withdraw')) {
+        created = true;
+        return {
+          status: 201,
+          body: { ok: true, withdrawal: { id: 'wd_test', status: 'requested', amount_micro: 12_500_000 }, amount: '12.500000', chain: 'polygon', duplicated: false },
+        };
+      }
+      return { status: 404, body: { error: 'not_found' } };
+    }, 'ru');
+    await tick();
+
+    const chain = window.document.querySelector('[data-pay="withdraw-chain"]') as HTMLSelectElement;
+    chain.value = 'polygon';
+    chain.dispatchEvent(new window.Event('change', { bubbles: true }));
+    (window.document.querySelector('[data-pay="withdraw-address"]') as HTMLInputElement).value = address;
+    (window.document.querySelector('[data-pay="withdraw-amount"]') as HTMLInputElement).value = '12,50';
+    window.document.querySelector('[data-pay="withdraw-form"]')!
+      .dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+    await tick();
+
+    const post = requests.find((request) => request.url.endsWith('/pay/withdraw') && request.init?.method === 'POST');
+    expect(post).toBeDefined();
+    expect(JSON.parse(String(post?.init?.body))).toEqual({ chain: 'polygon', address, amountMicro: 12_500_000 });
+    const headers = post?.init?.headers as Record<string, string>;
+    expect(headers['Idempotency-Key']).toMatch(/^[A-Za-z0-9._:-]{8,64}$/);
+    expect(window.document.querySelector('[data-pay="withdraw-message"]')?.textContent).toContain('Заявка wd_test создана');
+    expect(window.document.querySelector('[data-pay="withdrawal-history"]')?.textContent).toContain('На рассмотрении');
+    expect(window.document.querySelector('[data-pay="withdrawal-history"]')?.textContent).toContain('Polygon PoS');
   });
 
   it('503 signer_not_configured объясняет причину человеческим языком', async () => {

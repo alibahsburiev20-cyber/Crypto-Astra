@@ -83,6 +83,56 @@
       </div>
     </section>
 
+    <section class="pay-section pay-withdraw-section" aria-labelledby="pay-withdraw-title">
+      <div class="pay-withdraw-shell">
+        <div class="pay-withdraw-intro">
+          <span class="pay-withdraw-kicker" data-i18n="withdrawal.kicker">Заявка на вывод</span>
+          <h3 id="pay-withdraw-title" data-i18n="withdrawal.title">Вывод на кошелёк</h3>
+          <p class="pay-muted" data-i18n="withdrawal.lead">Заявку можно будет создать на средства USD-баланса, сформированного депозитами.</p>
+          <div class="pay-withdraw-art" aria-hidden="true">
+            <img src="/sprites/pay/withdrawal-wallet.png" alt="" width="256" height="256" loading="lazy" decoding="async">
+          </div>
+          <p class="pay-withdraw-disclaimer" data-i18n="withdrawal.disclaimer">Отправка формы создаёт только заявку. Это не перевод в блокчейне и не обещание выплаты.</p>
+        </div>
+
+        <div class="pay-withdraw-panel">
+          <p class="pay-withdraw-status" data-pay="withdraw-status" data-state="checking" role="status" aria-live="polite" data-i18n="withdrawal.statusChecking">Проверяем, принимаются ли заявки…</p>
+          <div class="pay-withdraw-balance">
+            <span data-i18n="withdrawal.balance">Баланс аккаунта</span>
+            <strong data-pay="withdraw-balance">— USD</strong>
+          </div>
+
+          <form class="pay-withdraw-form" data-pay="withdraw-form" novalidate>
+            <label for="pay-withdraw-chain" data-i18n="withdrawal.network">Сеть получения</label>
+            <select id="pay-withdraw-chain" name="chain" data-pay="withdraw-chain" aria-describedby="pay-withdraw-network-hint" disabled>
+              <option value="" data-i18n="withdrawal.networkLoading">Проверяем сети…</option>
+            </select>
+            <p class="pay-withdraw-help" id="pay-withdraw-network-hint" data-pay="withdraw-network-note" data-i18n="withdrawal.networkHint">Сеть и токен будут показаны сервером. Выбирайте ту же сеть в кошельке.</p>
+
+            <label for="pay-withdraw-address" data-i18n="withdrawal.address">Адрес получения</label>
+            <input id="pay-withdraw-address" name="address" data-pay="withdraw-address" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="96" aria-describedby="pay-withdraw-message" required disabled data-i18n-placeholder="withdrawal.addressPlaceholder" placeholder="Вставьте адрес кошелька">
+
+            <label for="pay-withdraw-amount" data-i18n="withdrawal.amount">Сумма заявки (USD)</label>
+            <div class="pay-withdraw-amount">
+              <input id="pay-withdraw-amount" name="amount" data-pay="withdraw-amount" type="text" inputmode="decimal" autocomplete="off" maxlength="20" aria-describedby="pay-withdraw-limits pay-withdraw-message" required disabled data-i18n-placeholder="withdrawal.amountPlaceholder" placeholder="0,00">
+              <span>USD</span>
+            </div>
+            <p class="pay-withdraw-help" id="pay-withdraw-limits" data-pay="withdraw-limits">Лимиты загрузятся вместе со статусом заявок.</p>
+
+            <button class="cta pay-withdraw-submit" data-pay="withdraw-submit" type="submit" disabled data-i18n="withdrawal.submit">Создать заявку</button>
+            <p class="pay-withdraw-message" id="pay-withdraw-message" data-pay="withdraw-message" role="status" aria-live="polite"></p>
+          </form>
+
+          <div class="pay-withdraw-requests">
+            <h4 data-i18n="withdrawal.requests">Мои заявки</h4>
+            <div class="pay-withdraw-list" data-pay="withdrawal-history" role="list" aria-live="polite">
+              <p class="pay-muted" data-i18n="withdrawal.historyLoading">Загружаем заявки…</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="pay-section" aria-labelledby="pay-shop-title">
       <h3 id="pay-shop-title" data-i18n="shop.title">Витрина</h3>
       <div class="pay-grid" data-pay="products" aria-live="polite">

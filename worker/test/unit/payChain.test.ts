@@ -4,7 +4,7 @@
 // деньги при переезде: разные decimals, чужой контракт, адрес не той формы и
 // обещание игроку там, где код ещё ничего не умеет.
 import { describe, expect, it } from 'vitest';
-import { payAddress, payStatus } from '../../src/routes/pay';
+import { payAddress, payStatus, payWithdrawals } from '../../src/routes/pay';
 import { handleAddress } from '../../../signer/src/index';
 import { makeD1 } from '../helpers/d1';
 import { ensurePaySchema, resetPaySchemaForTests } from '../../src/pay/schema';
@@ -280,6 +280,52 @@ describe('выдача адреса после смены сети', () => {
     const legacy = await db.prepare('SELECT address FROM pay_addresses WHERE user_id = ? AND chain = ?')
       .bind('u1', 'tron').first<{ address: string }>();
     expect(legacy?.address).toBe(TRON_ADDR);
+  });
+
+  it('маршрут заявок возвращает лимиты по сетям, не включая выплаты', async () => {
+    resetPaySchemaForTests();
+    const { db } = makeD1();
+    await ensurePaySchema(db);
+    const res = await payWithdrawals({
+      DB: db,
+      PAYMENTS_ENABLED: 'on',
+      PAYOUTS_ENABLED: 'off',
+      PAY_CHAIN: 'bsc',
+      PAY_NETWORK: 'mainnet',
+      PAY_EVM_CHAINS: 'bnb,polygon',
+    } as never, { userId: 'u1' } as never);
+
+    expect(res.status).toBe(200);
+    const body = await res.json() as {
+      asset: string;
+      withdrawalAsset: string;
+      balanceMicro: number;
+      payoutsEnabled: boolean;
+      stopped: boolean;
+      maxAmountMicro: number;
+      dailyLimitMicro: number;
+      withdrawalNetworks: Array<{
+        chain: string;
+        asset: string;
+        ready: boolean;
+        minAmountMicro: number;
+      }>;
+      items: unknown[];
+    };
+    expect(body).toMatchObject({
+      asset: 'USD',
+      withdrawalAsset: 'USDC',
+      balanceMicro: 0,
+      payoutsEnabled: false,
+      stopped: false,
+      maxAmountMicro: 5_000_000_000,
+      dailyLimitMicro: 20_000_000_000,
+      items: [],
+    });
+    expect(body.withdrawalNetworks).toEqual([
+      expect.objectContaining({ chain: 'bsc', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 }),
+      expect.objectContaining({ chain: 'polygon', asset: 'USDC', ready: true, minAmountMicro: 1_000_000 }),
+    ]);
   });
 
   it('кривая метка в базе — отказ, а не «покажем что нашли»', async () => {
